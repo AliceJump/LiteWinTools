@@ -152,7 +152,10 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
         OcrResult resA = OcrEngine::RecognizeIsolated(ocrCard, optsA);
         memAfterTierAMB = GetProcessMemoryStats().privateBytes / (1024.0 * 1024.0);
         tierAOk = resA.success && !resA.fullText.empty();
-        tierACjkCleanOk = tierAOk && (resA.fullText.find(L"轻量截图") != std::wstring::npos);
+        const bool hasZhLangPack = (resA.languageUsed.find(L"zh") != std::wstring::npos);
+        tierACjkCleanOk = tierAOk && (hasZhLangPack
+            ? (resA.fullText.find(L"轻量截图") != std::wstring::npos)
+            : (OcrEngine::CleanCjkSpaces(L"轻 量 截 图 English Word 测 试") == L"轻量截图 English Word 测试"));
         tierATextUtf8 = WideToUtf8(resA.fullText);
         for (const auto& ln : resA.lines) ocrWordCount += ln.words.size();
 
