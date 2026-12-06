@@ -212,20 +212,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     if (args.size() >= 2 && (args[1] == L"--version" || args[1] == L"-v")) {
-        const std::string ver = "LitePhotos v0.1.0 (LiteWinTools x64)\r\n";
+        const std::string ver = "LitePhotos v0.1.1 (LiteWinTools x64)\r\n";
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             DWORD written = 0;
             WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), ver.data(), static_cast<DWORD>(ver.size()), &written, nullptr);
             FreeConsole();
         } else {
-            MessageBoxW(nullptr, L"LitePhotos v0.1.0 (LiteWinTools x64)", L"LitePhotos", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(nullptr, L"LitePhotos v0.1.1 (LiteWinTools x64)", L"LitePhotos", MB_OK | MB_ICONINFORMATION);
         }
         return 0;
     }
 
     if (args.size() >= 2 && (args[1] == L"--help" || args[1] == L"-h" || args[1] == L"/?")) {
         const wchar_t* helpMsg =
-            L"LitePhotos v0.1.0 — Windows 11 原生轻量全格式看图与快速调色工具\n\n"
+            L"LitePhotos v0.1.1 — Windows 11 原生轻量全格式看图与快速调色工具\n\n"
             L"用法:\n"
             L"  LitePhotos.exe [图片或文件夹路径]\n\n"
             L"常用快捷键:\n"

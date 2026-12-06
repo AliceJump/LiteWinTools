@@ -1044,7 +1044,7 @@ void ViewerWindow::RunOcr(bool forceReRun) {
                     L" ms)，已复制 " + std::to_wstring(ocrResult_.fullText.size()) + L" 字 (点击词块可单独复制)", 3200);
     } else {
         ocrActive_ = false;
-        toast_.Show(ocrResult_.fullText.empty() ? L"未识别到文字 (可右键切换 B 离线或 D AI 引擎)" : ocrResult_.errorMessage, 2800, true);
+        toast_.Show(ocrResult_.fullText.empty() ? L"未识别到文字 (可右键切换 D / B / A 引擎)" : ocrResult_.errorMessage, 2800, true);
     }
     SetTimer(hwnd_, kToastTimerId, 3300, nullptr);
     LayoutUI();
@@ -1207,13 +1207,13 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, VC_OCR, L"OCR 识别文字 (O)");
     HMENU ocrSub = CreatePopupMenu();
-    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::Auto ? MF_CHECKED : 0), VC_CTX_OCR_TIER_AUTO, L"Auto (A→B→D 依次递增)");
-    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::TierA_WinNative ? MF_CHECKED : 0), VC_CTX_OCR_TIER_A, L"使用 Tier A: Windows 原生快识");
-    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::TierB_OnnxPPOCR ? MF_CHECKED : 0), VC_CTX_OCR_TIER_B, L"使用 Tier B: PP-OCRv4 离线高精度");
+    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::Auto ? MF_CHECKED : 0), VC_CTX_OCR_TIER_AUTO, L"Auto (D→B→A 优先高精度自动回退)");
     AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::TierD_VisionApi ? MF_CHECKED : 0), VC_CTX_OCR_TIER_D, L"使用 Tier D: 视觉大模型 API");
+    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::TierB_OnnxPPOCR ? MF_CHECKED : 0), VC_CTX_OCR_TIER_B, L"使用 Tier B: PP-OCRv4 离线高精度");
+    AppendMenuW(ocrSub, MF_STRING | (ocrTier_ == OcrTier::TierA_WinNative ? MF_CHECKED : 0), VC_CTX_OCR_TIER_A, L"使用 Tier A: Windows 原生快识");
     AppendMenuW(ocrSub, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(ocrSub, MF_STRING, VC_CTX_OCR_OPEN_INI, L"配置 OCR / API (settings.ini)...");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ocrSub), L"OCR 识别引擎 (A / B / D)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ocrSub), L"OCR 识别引擎 (D / B / A)");
     if (ocrActive_ && !ocrResult_.fullText.empty()) {
         AppendMenuW(menu, MF_STRING, VC_CTX_OCR_COPY_ALL, L"复制全部 OCR 识别文字");
     }

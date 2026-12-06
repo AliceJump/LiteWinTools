@@ -109,6 +109,9 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     bool tierACjkCleanOk = false;
     bool tierBOk = false;
     bool tierDOk = mockApiUrl.empty(); // skipped if no mock url passed
+    bool autoPickDOk = mockApiUrl.empty();
+    bool autoFallbackBOk = false;
+    bool autoFallbackAOk = false;
     size_t ocrWordCount = 0;
     std::string tierATextUtf8, tierBTextUtf8, tierDTextUtf8;
     double memBeforeOcrMB = 0.0, memAfterTierAMB = 0.0, memAfterTierBMB = 0.0, memAfterTierDMB = 0.0;
@@ -188,9 +191,46 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
             memAfterTierDMB = GetProcessMemoryStats().privateBytes / (1024.0 * 1024.0);
             tierDOk = resD.success && !resD.fullText.empty();
             tierDTextUtf8 = resD.success ? WideToUtf8(resD.fullText) : WideToUtf8(resD.errorMessage);
+
+            // Auto (D -> B -> A): Pick D when Vision API succeeds
+            OcrOptions optsAutoD = optsD;
+            optsAutoD.tier = OcrTier::Auto;
+            OcrResult resAutoD = OcrEngine::RecognizeIsolated(ocrCard, optsAutoD);
+            autoPickDOk = resAutoD.success && resAutoD.tierUsed == OcrTier::TierD_VisionApi && !resAutoD.fullText.empty();
+
+            // Auto (D -> B -> A): Fallback to B when Vision API fails (HTTP 500 on /v1/fail)
+            std::wstring failUrl = mockApiUrl;
+            size_t pathPos = failUrl.rfind(L"/v1/");
+            if (pathPos != std::wstring::npos) failUrl = failUrl.substr(0, pathPos) + L"/v1/fail";
+            OcrOptions optsAutoB = optsD;
+            optsAutoB.tier = OcrTier::Auto;
+            optsAutoB.apiUrl = failUrl;
+            OcrResult resAutoB = OcrEngine::RecognizeIsolated(ocrCard, optsAutoB);
+            autoFallbackBOk = tierBInstalled
+                ? (resAutoB.success &&
+                   resAutoB.tierUsed == OcrTier::TierB_OnnxPPOCR &&
+                   (resAutoB.fullText.find(L"LiteWinTools") != std::wstring::npos) &&
+                   (resAutoB.fullText.find(L"轻量") != std::wstring::npos))
+                : (resAutoB.success &&
+                   resAutoB.tierUsed == OcrTier::TierA_WinNative &&
+                   !resAutoB.fullText.empty());
         } else {
             memAfterTierDMB = memAfterTierBMB;
+            autoFallbackBOk = true;
         }
+
+        // Auto (D -> B -> A): Fallback to A when D unconfigured and B models unavailable
+        OcrOptions optsAutoA{};
+        optsAutoA.tier = OcrTier::Auto;
+        optsAutoA.preferredLang = L"zh-Hans-CN";
+        optsAutoA.cleanCjkSpaces = true;
+        optsAutoA.modelDir = L"C:\\__lite_missing_ocr_models__";
+        OcrResult resAutoA = OcrEngine::RecognizeIsolated(ocrCard, optsAutoA);
+        const bool hasZhAutoA = (resAutoA.languageUsed.find(L"zh") != std::wstring::npos);
+        autoFallbackAOk = resAutoA.success &&
+                          resAutoA.tierUsed == OcrTier::TierA_WinNative &&
+                          !resAutoA.fullText.empty() &&
+                          (!hasZhAutoA || resAutoA.fullText.find(L"轻量截图") != std::wstring::npos);
 
         // Bake full annotations (Rect, Ellipse, Arrow, Pen, Highlighter, Mosaic, Blur, Redact, Step, Text) + Beautify Shadow
         int cw = std::min(900, baseImg.width);
@@ -252,6 +292,9 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     rep << "tierB_text=" << tierBTextUtf8 << "\n";
     rep << "tierD_ok=" << (tierDOk ? 1 : 0) << "\n";
     rep << "tierD_text=" << tierDTextUtf8 << "\n";
+    rep << "auto_dba_pick_d_ok=" << (autoPickDOk ? 1 : 0) << "\n";
+    rep << "auto_dba_fallback_b_ok=" << (autoFallbackBOk ? 1 : 0) << "\n";
+    rep << "auto_dba_fallback_a_ok=" << (autoFallbackAOk ? 1 : 0) << "\n";
     rep << "ocr_word_count=" << ocrWordCount << "\n";
     rep << "mem_before_ocr_mb=" << memBeforeOcrMB << "\n";
     rep << "mem_after_tierA_mb=" << memAfterTierAMB << "\n";
@@ -261,7 +304,8 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     rep << "record_mp4_bytes=" << mp4Bytes << "\n";
     rep.close();
 
-    return (d2dOk && bakeOk && savePngOk && lassoOk && tierAOk && tierACjkCleanOk && tierBOk && tierDOk && recOk && mp4HasFtyp) ? 0 : 1;
+    return (d2dOk && bakeOk && savePngOk && lassoOk && tierAOk && tierACjkCleanOk && tierBOk && tierDOk &&
+            autoPickDOk && autoFallbackBOk && autoFallbackAOk && recOk && mp4HasFtyp) ? 0 : 1;
 }
 
 int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args) {
@@ -420,26 +464,26 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     if (args.size() >= 2 && (args[1] == L"--version" || args[1] == L"-v")) {
-        const std::string ver = "LiteSnip v0.1.0 (LiteWinTools x64)\r\n";
+        const std::string ver = "LiteSnip v0.1.1 (LiteWinTools x64)\r\n";
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             DWORD written = 0;
             WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), ver.data(), static_cast<DWORD>(ver.size()), &written, nullptr);
             FreeConsole();
         } else {
-            MessageBoxW(nullptr, L"LiteSnip v0.1.0 (LiteWinTools x64)", L"LiteSnip", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(nullptr, L"LiteSnip v0.1.1 (LiteWinTools x64)", L"LiteSnip", MB_OK | MB_ICONINFORMATION);
         }
         return 0;
     }
 
     if (args.size() >= 2 && (args[1] == L"--help" || args[1] == L"-h" || args[1] == L"/?")) {
         const wchar_t* helpMsg =
-            L"LiteSnip v0.1.0 — Windows 11 原生轻量截图/贴图/OCR/录屏工具\n\n"
+            L"LiteSnip v0.1.1 — Windows 11 原生轻量截图/贴图/OCR/录屏工具\n\n"
             L"用法:\n"
             L"  LiteSnip.exe [--tray]           启动极简托盘守护 (~1.4 MB 常驻)\n"
             L"  LiteSnip.exe --capture          区域 / 智能窗口截图\n"
             L"  LiteSnip.exe --window           智能窗口截图\n"
             L"  LiteSnip.exe --lasso            自由套索截图 (透明 Alpha)\n"
-            L"  LiteSnip.exe --ocr              框选 OCR 提字 (A→B→D 递增)\n"
+            L"  LiteSnip.exe --ocr              框选 OCR 提字 (D→B→A 自动回退)\n"
             L"  LiteSnip.exe --fullscreen       全屏截图\n"
             L"  LiteSnip.exe --delay <秒>       延时截图\n"
             L"  LiteSnip.exe --record           H.264 MP4 区域录屏\n"

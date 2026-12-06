@@ -71,7 +71,7 @@ bool OcrPopupWindow::Init(HINSTANCE hInst, PixelBuffer image, std::function<void
     hwnd_ = CreateWindowExW(
         WS_EX_TOPMOST,
         kOcrPopupClass,
-        L"LiteSnip OCR 提字结果 (A→B→D 依次递增)",
+        L"LiteSnip OCR 提字结果 (D→B→A 自动回退)",
         WS_OVERLAPPEDWINDOW,
         sx, sy, winW, winH,
         nullptr, nullptr, hInst, this);
@@ -148,9 +148,9 @@ void OcrPopupWindow::LayoutControls() {
         if (b) MoveWindow(b, x, y, bw, btnH, TRUE);
         x += bw + gap;
     };
-    place(btnTierA_,  DipToPx(84, dpi));
-    place(btnTierB_,  DipToPx(106, dpi));
     place(btnTierD_,  DipToPx(76, dpi));
+    place(btnTierB_,  DipToPx(106, dpi));
+    place(btnTierA_,  DipToPx(84, dpi));
     x += DipToPx(6, dpi);
     place(btnCopy_,   DipToPx(76, dpi));
     place(btnMerge_,  DipToPx(76, dpi));
@@ -182,7 +182,7 @@ void OcrPopupWindow::UpdateUiFromResult() {
             SetWindowTextW(editHwnd_, L"");
             SetWindowTextW(statusHwnd_,
                 (lastResult_.engineName + L" | 耗时 " + std::to_wstring(lastResult_.elapsedMs) +
-                 L" ms | 未检测到文字（可点击上方 B 或 D 升级引擎重试）").c_str());
+                 L" ms | 未检测到文字（可点击上方 D / B / A 切换引擎重试）").c_str());
         } else {
             SetWindowTextW(editHwnd_, lastResult_.fullText.c_str());
             ClipboardUtil::CopyText(lastResult_.fullText, hwnd_);

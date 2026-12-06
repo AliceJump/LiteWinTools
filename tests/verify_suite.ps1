@@ -72,13 +72,13 @@ $psMock.AddScript({
             $body = $sr.ReadToEnd()
             $sr.Close()
 
-            $okReq = ($auth -eq "Bearer lite-test-key") -and ($body -match "data:image/png;base64,")
+            $okReq = ($req.Url.AbsolutePath -ne "/v1/fail") -and ($auth -eq "Bearer lite-test-key") -and ($body -match "data:image/png;base64,")
             if ($okReq) {
                 $respJson = '{"id":"mock-1","choices":[{"message":{"role":"assistant","content":"LiteWinTools 轻量截图工具测试\nWindows 11 Native C++20 OCR Engine"}}]}'
                 $ctx.Response.StatusCode = 200
             } else {
-                $respJson = '{"error":{"message":"invalid mock request"}}'
-                $ctx.Response.StatusCode = 400
+                $respJson = '{"error":{"message":"simulated upstream failure"}}'
+                $ctx.Response.StatusCode = 500
             }
             $bytes = [System.Text.Encoding]::UTF8.GetBytes($respJson)
             $ctx.Response.ContentType = "application/json; charset=utf-8"

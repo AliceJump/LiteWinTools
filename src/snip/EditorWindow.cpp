@@ -242,11 +242,11 @@ void EditorWindow::LayoutUI() {
         sx += 118.0f * dpi;
         topButtons_.push_back({ ED_OCR_REDACT_TOGGLE, IconId::RedactBlack, ocrRedactMode_ ? L"点击词涂黑: 开" : L"点击词涂黑: 关", L"开启后点击识别出的任意文字块直接涂黑脱敏", { sx, row2Y, sx + 124.0f * dpi, row2Y + subH }, ocrRedactMode_, true });
         sx += 130.0f * dpi;
-        topButtons_.push_back({ ED_OCR_TIER_A, IconId::None, L"A快识", L"使用 Tier A Windows 原生识别", { sx, row2Y, sx + 52.0f * dpi, row2Y + subH }, ocrResult_.tierUsed == OcrTier::TierA_WinNative });
+        topButtons_.push_back({ ED_OCR_TIER_D, IconId::None, L"D视觉", L"使用 Tier D 视觉大模型 API", { sx, row2Y, sx + 52.0f * dpi, row2Y + subH }, ocrResult_.tierUsed == OcrTier::TierD_VisionApi });
         sx += 56.0f * dpi;
         topButtons_.push_back({ ED_OCR_TIER_B, IconId::None, L"B离线", L"使用 Tier B PP-OCRv4 离线模型", { sx, row2Y, sx + 52.0f * dpi, row2Y + subH }, ocrResult_.tierUsed == OcrTier::TierB_OnnxPPOCR });
         sx += 56.0f * dpi;
-        topButtons_.push_back({ ED_OCR_TIER_D, IconId::None, L"D视觉", L"使用 Tier D 视觉大模型 API", { sx, row2Y, sx + 52.0f * dpi, row2Y + subH }, ocrResult_.tierUsed == OcrTier::TierD_VisionApi });
+        topButtons_.push_back({ ED_OCR_TIER_A, IconId::None, L"A快识", L"使用 Tier A Windows 原生识别", { sx, row2Y, sx + 52.0f * dpi, row2Y + subH }, ocrResult_.tierUsed == OcrTier::TierA_WinNative });
         sx += 58.0f * dpi;
         std::wstring langBtn = (ocrLang_ == L"zh-Hans-CN") ? L"中/英" : L"EN";
         topButtons_.push_back({ ED_OCR_SWITCH_LANG, IconId::OcrText, langBtn, L"切换 Tier A 识别语言并重新识别", { sx, row2Y, sx + 66.0f * dpi, row2Y + subH } });
@@ -546,10 +546,10 @@ void EditorWindow::RunOcr() {
     if (ocrResult_.success) {
         ocrActive_ = true;
         if (ocrResult_.fullText.empty()) {
-            toast_.Show(ocrResult_.engineName + L": 未检测到文字，可点上方 B离线 / D视觉 升级", 2600);
+            toast_.Show(ocrResult_.engineName + L": 未检测到文字，可点上方 D视觉 / B离线 / A快识 切换", 2600);
         } else {
             toast_.Show(ocrResult_.engineName + L" 完成 (" + std::to_wstring(ocrResult_.elapsedMs) +
-                        L" ms)，点词可复制或点上方升级引擎", 3000);
+                        L" ms)，点词可复制或点上方切换 D/B/A 引擎", 3000);
         }
     } else {
         ocrActive_ = true; // keep A/B/D switcher visible so user can switch tier

@@ -307,7 +307,7 @@ std::wstring OcrEngine::CleanCjkSpaces(const std::wstring& text) {
 
 std::wstring OcrEngine::TierShortName(OcrTier tier) {
     switch (tier) {
-    case OcrTier::Auto: return L"Auto (A→B→D 递增)";
+    case OcrTier::Auto: return L"Auto (D→B→A 回退)";
     case OcrTier::TierA_WinNative: return L"A·系统快识";
     case OcrTier::TierB_OnnxPPOCR: return L"B·PP-OCRv4离线";
     case OcrTier::TierD_VisionApi: return L"D·视觉API";
@@ -334,25 +334,21 @@ OcrResult OcrEngine::RecognizeInProcess(const PixelBuffer& img, const OcrOptions
     } else if (opts.tier == OcrTier::TierD_VisionApi) {
         res = OcrVisionApi::Recognize(img, opts);
     } else {
-        // Auto (ABD progressive escalation): A -> B -> D
-        res = RecognizeWinRtTierA(img, opts.preferredLang, opts.cleanCjkSpaces);
-        if (!res.success || res.fullText.empty()) {
-            if (OcrOnnx::IsAvailable(opts.modelDir)) {
-                OcrResult resB = OcrOnnx::Recognize(img, opts.modelDir);
-                if (resB.success && !resB.fullText.empty()) {
-                    res = std::move(resB);
-                } else if (!res.success && !resB.errorMessage.empty()) {
-                    res = std::move(resB);
-                }
-            }
-        }
-        if ((!res.success || res.fullText.empty()) && !opts.apiUrl.empty()) {
+        // Auto (DBA fallback): D (Vision API) -> B (Offline PP-OCRv4) -> A (Windows Native)
+        if (!opts.apiUrl.empty()) {
             OcrResult resD = OcrVisionApi::Recognize(img, opts);
             if (resD.success && !resD.fullText.empty()) {
                 res = std::move(resD);
-            } else if (!res.success && !resD.errorMessage.empty()) {
-                res = std::move(resD);
             }
+        }
+        if ((!res.success || res.fullText.empty()) && OcrOnnx::IsAvailable(opts.modelDir)) {
+            OcrResult resB = OcrOnnx::Recognize(img, opts.modelDir);
+            if (resB.success && !resB.fullText.empty()) {
+                res = std::move(resB);
+            }
+        }
+        if (!res.success || res.fullText.empty()) {
+            res = RecognizeWinRtTierA(img, opts.preferredLang, opts.cleanCjkSpaces);
         }
     }
 

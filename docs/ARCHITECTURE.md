@@ -21,7 +21,7 @@
    - `D2DContext`：D3D11 / D2D1.3 Flip-Model SwapChain、离屏渲染与硬件/WARP 自适应上下文
    - `Win11Theme` & `FluentUI` & `VectorIcons`：深浅色主题同步、DWM 原生圆角、纯 Direct2D 几何矢量图标与轻量 UI 原语
    - `ImageCodec`：WIC 全格式解码/编码、EXIF Orientation (1–8) 自动旋转、ICC 色彩空间转换、GIF 多帧时序提取、Direct2D SVG 载体与原生 TGA / Netpbm (PPM/PGM/PBM) 编解码
-   - `OcrEngine` / `OcrOnnx` / `OcrVisionApi`：共享内存跨进程调度 + `A → B → D` 三层渐进式 OCR 管线
+   - `OcrEngine` / `OcrOnnx` / `OcrVisionApi`：共享内存跨进程调度 + `D → B → A` 三层自动回退 OCR 管线
    - `ClipboardUtil` / `Settings` / `MemoryGuard`：PNG + `CF_DIBV5` 双格式剪贴板、INI 持久化配置、工作集主动修剪与内存探针
 2. **`LiteSnip.exe`（`src/snip/`）**：极速截图、聚光自由套索、非破坏性矢量标注、置顶贴图、悬浮 OCR 与 H.264 录屏工具
 3. **`LitePhotos.exe`（`src/photos/`）**：高帧率全格式看图、GPU 实时调色滤镜裁剪、双图同步对比与 EXIF/直方图分析器
@@ -39,7 +39,7 @@
 - 无论是系统 `Windows.Media.Ocr`（加载后常驻 25–40 MB）还是离线 `onnxruntime.dll` + PP-OCRv4（推理峰值 120–180 MB），一旦进入主进程便难以完全卸载。
 - `OcrEngine::RecognizeIsolated` 将输入 BGRA 位图与序列化 `OcrOptions` 写入 `Local\LiteOcrIn_<pid>_<tick>` 命名共享内存，无窗口拉起当前可执行文件的 `--ocr-worker` 模式执行推理，结果写回 `Local\LiteOcrOut_<pid>_<tick>` 后子进程立即终结。
 - 实测在连续执行 Tier A、Tier B 与 Tier D 识别前后，宿主进程私有内存增量接近 **0.00 MB**。
-- **三层递增引擎细节**：
+- **三层自动回退引擎细节（`D → B → A`：优先高精度，逐级离线兜底）**：
   - **Tier A（`OcrEngine.cpp`）**：针对小尺寸截图自动 2× 双线性放大提升小字召回率，并通过 `CleanCjkSpaces` 消除中日韩字符与全角标点间的伪空格。
   - **Tier B（`OcrOnnx.cpp`）**：零 OpenCV 纯 C++20 实现——白边填充防裁切、ImageNet 均值方差归一化、DBNet 概率图 8-连通域 BFS 聚类、Vatti Unclip 轴对齐扩张、多列行重叠阅读序排序、高度 48px 等比缩放及 CTC Greedy 解码。
   - **Tier D（`OcrVisionApi.cpp`）**：零第三方网络库，基于系统 `winhttp.dll` 组装内存 PNG Base64 Data URI 请求并手写 RFC 8259 转义/解析器读取 `/v1/chat/completions` 响应，原生支持 HTTPS 与本地 HTTP 推理服务端。

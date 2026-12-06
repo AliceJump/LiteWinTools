@@ -300,16 +300,16 @@ void ShowTrayMenu(TrayState& st) {
 
     HMENU ocrMenu = CreatePopupMenu();
     AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::Auto ? MF_CHECKED : 0),
-        TC_OCR_TIER_AUTO, L"Auto (A→B→D 依次递增)");
-    AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::TierA_WinNative ? MF_CHECKED : 0),
-        TC_OCR_TIER_A, L"Tier A: Windows 原生快识");
+        TC_OCR_TIER_AUTO, L"Auto (D→B→A 优先高精度自动回退)");
+    AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::TierD_VisionApi ? MF_CHECKED : 0),
+        TC_OCR_TIER_D, L"Tier D: 视觉大模型 API (最高精度)");
     AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::TierB_OnnxPPOCR ? MF_CHECKED : 0),
         TC_OCR_TIER_B, L"Tier B: PP-OCRv4 离线高精度");
-    AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::TierD_VisionApi ? MF_CHECKED : 0),
-        TC_OCR_TIER_D, L"Tier D: 视觉大模型 API");
+    AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::TierA_WinNative ? MF_CHECKED : 0),
+        TC_OCR_TIER_A, L"Tier A: Windows 原生快识 (兜底)");
     AppendMenuW(ocrMenu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(ocrMenu, MF_STRING, TC_OCR_OPEN_INI, L"配置 OCR / API (settings.ini)...");
-    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ocrMenu), L"OCR 默认引擎 (ABD 依次递增)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(ocrMenu), L"OCR 默认引擎 (D→B→A 自动回退)");
 
     AppendMenuW(menu, MF_STRING | (st.settings.hijackSystemHotkeys ? MF_CHECKED : 0), TC_OPT_HIJACK_SYS, L"接管系统截图键 (Win+Shift+S / Win+Shift+T / PrtSc)");
     AppendMenuW(menu, MF_STRING | (IsAutoRunEnabled() ? MF_CHECKED : 0), TC_OPT_AUTORUN, L"开机自启动托盘守护");
