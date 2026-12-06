@@ -1,0 +1,386 @@
+#include "snip/PinWindow.h"
+#include "core/Win11Theme.h"
+#include "core/ClipboardUtil.h"
+#include "core/ImageCodec.h"
+#include "core/OcrEngine.h"
+#include "core/Settings.h"
+#include <commdlg.h>
+#include <vector>
+#include <algorithm>
+
+namespace lite {
+
+namespace {
+std::vector<HWND> g_pinWindows;
+constexpr wchar_t kPinClassName[] = L"LiteSnip_PinWindow";
+constexpr UINT_PTR kToastTimerId = 1;
+
+enum PinMenuCmd {
+    CMD_COPY = 1001,
+    CMD_OCR,
+    CMD_SAVE,
+    CMD_EDIT,
+    CMD_RESET_SCALE,
+    CMD_RESET_OPACITY,
+    CMD_COLLAPSE,
+    CMD_CLOSE,
+    CMD_CLOSE_ALL
+};
+} // namespace
+
+int PinWindow::ActiveCount() noexcept {
+    return static_cast<int>(g_pinWindows.size());
+}
+
+void PinWindow::CloseAll() {
+    auto copy = g_pinWindows;
+    for (HWND h : copy) {
+        if (IsWindow(h)) DestroyWindow(h);
+    }
+}
+
+bool PinWindow::Create(
+    HINSTANCE hInst,
+    PixelBuffer image,
+    POINT screenPos,
+    std::function<void(PixelBuffer)> onOpenEditor,
+    std::function<void()> onClosed) {
+    if (!image.Valid()) return false;
+    auto* win = new PinWindow();
+    win->onOpenEditor_ = std::move(onOpenEditor);
+    win->onClosed_ = std::move(onClosed);
+    if (!win->Init(hInst, std::move(image), screenPos)) {
+        delete win;
+        return false;
+    }
+    return true;
+}
+
+bool PinWindow::Init(HINSTANCE hInst, PixelBuffer image, POINT screenPos) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_DBLCLKS;
+        wc.lpfnWndProc = WndProc;
+        wc.hInstance = hInst;
+        wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
+        wc.lpszClassName = kPinClassName;
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+
+    pixels_ = std::move(image);
+    if (!pixels_.premultiplied) pixels_.ConvertToPremultiplied();
+
+    int w = std::max(32, pixels_.width);
+    int h = std::max(32, pixels_.height);
+
+    hwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED,
+        kPinClassName, L"LiteSnip Pin",
+        WS_POPUP,
+        screenPos.x, screenPos.y, w, h,
+        nullptr, nullptr, hInst, this);
+    if (!hwnd_) return false;
+
+    SetLayeredWindowAttributes(hwnd_, 0, opacity_, LWA_ALPHA);
+    ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
+
+    if (!d2d_.Initialize(hwnd_, static_cast<uint32_t>(w), static_cast<uint32_t>(h))) {
+        DestroyWindow(hwnd_);
+        return false;
+    }
+    bitmap_ = d2d_.CreateBitmapFromPixels(pixels_);
+    g_pinWindows.push_back(hwnd_);
+
+    ShowWindow(hwnd_, SW_SHOW);
+    UpdateWindow(hwnd_);
+    Render();
+    return true;
+}
+
+void PinWindow::UpdateWindowSize() {
+    if (!hwnd_ || !pixels_.Valid()) return;
+    RECT rc{};
+    GetWindowRect(hwnd_, &rc);
+    int nw = collapsed_ ? 140 : std::max(36, static_cast<int>(std::lround(pixels_.width * scale_)));
+    int nh = collapsed_ ? 44 : std::max(36, static_cast<int>(std::lround(pixels_.height * scale_)));
+    SetWindowPos(hwnd_, HWND_TOPMOST, rc.left, rc.top, nw, nh, SWP_NOACTIVATE);
+    d2d_.Resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh));
+    Render();
+}
+
+void PinWindow::Render() {
+    if (!d2d_.BeginDraw()) return;
+    auto* dc = d2d_.DC();
+    auto pal = GetThemePalette(IsSystemDarkMode());
+    float w = static_cast<float>(d2d_.Width());
+    float h = static_cast<float>(d2d_.Height());
+    float dpi = GetWindowDpiScale(hwnd_);
+
+    dc->Clear(ToD2D(pal.windowBg));
+    if (collapsed_) {
+        if (bitmap_) {
+            RectF thumb{ 6.0f, 6.0f, 38.0f, h - 6.0f };
+            dc->DrawBitmap(bitmap_.Get(), ToD2D(thumb), 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
+        }
+        wchar_t label[64]{};
+        swprintf_s(label, L"贴图 %dx%d", pixels_.width, pixels_.height);
+        d2d_.DrawTextSimple(label, { 44.0f, 0, w - 8.0f, h }, 12.0f * dpi, pal.textPrimary);
+    } else if (bitmap_) {
+        auto mode = (scale_ >= 2.0f) ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
+        dc->DrawBitmap(bitmap_.Get(), D2D1::RectF(0, 0, w, h), 1.0f, mode);
+    }
+
+    // Crisp subtle frame border so white screenshots remain distinguishable against white windows
+    ColorF borderCol = hovered_ ? pal.accent : ColorF::FromHex(0x4CC2FF, 0.55f);
+    dc->DrawRectangle(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), d2d_.SolidBrush(borderCol), hovered_ ? 2.0f : 1.2f);
+
+    if (toast_.Active()) {
+        ui::DrawToast(d2d_, toast_, { 0, 0, w, h }, pal, dpi);
+    }
+    d2d_.EndDraw(true);
+}
+
+void PinWindow::RunOcrAndCopy() {
+    auto s = SettingsStore::LoadSnip();
+    OcrResult res = OcrEngine::RecognizeIsolated(pixels_, s.ocrLang);
+    if (res.success && !res.fullText.empty()) {
+        ClipboardUtil::CopyText(res.fullText, hwnd_);
+        toast_.Show(L"已识别并复制 " + std::to_wstring(res.fullText.size()) + L" 字");
+    } else {
+        toast_.Show(res.fullText.empty() ? L"未识别到文字" : res.errorMessage, 2200, true);
+    }
+    SetTimer(hwnd_, kToastTimerId, 2300, nullptr);
+    Render();
+}
+
+void PinWindow::SaveImageDialog() {
+    wchar_t fileBuf[MAX_PATH]{};
+    auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
+    wcsncpy_s(fileBuf, defName.c_str(), _TRUNCATE);
+
+    auto initDir = SettingsStore::LoadSnip().saveDir;
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
+    ofn.lpstrFile = fileBuf;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrInitialDir = initDir.c_str();
+    ofn.lpstrDefExt = L"png";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    if (GetSaveFileNameW(&ofn)) {
+        if (ImageCodec::SaveImageFile(pixels_, fileBuf)) {
+            toast_.Show(L"已保存贴图");
+        } else {
+            toast_.Show(L"保存失败", 2200, true);
+        }
+        SetTimer(hwnd_, kToastTimerId, 2300, nullptr);
+        Render();
+    }
+}
+
+void PinWindow::ShowContextMenu(POINT ptScreen) {
+    EnableDarkModeForAppMenus(IsSystemDarkMode());
+    HMENU menu = CreatePopupMenu();
+    if (!menu) return;
+    AppendMenuW(menu, MF_STRING, CMD_COPY, L"复制图片 (Ctrl+C)");
+    AppendMenuW(menu, MF_STRING, CMD_OCR, L"OCR 识别并复制文字 (O)");
+    AppendMenuW(menu, MF_STRING, CMD_SAVE, L"另存为... (Ctrl+S)");
+    if (onOpenEditor_) AppendMenuW(menu, MF_STRING, CMD_EDIT, L"在编辑器中标注...");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_RESET_SCALE, L"重置为 100% 大小");
+    AppendMenuW(menu, MF_STRING, CMD_RESET_OPACITY, L"重置为 100% 不透明");
+    AppendMenuW(menu, MF_STRING, CMD_COLLAPSE, collapsed_ ? L"展开贴图 (双击)" : L"折叠为迷你条 (双击)");
+    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, CMD_CLOSE, L"关闭贴图 (Esc)");
+    if (g_pinWindows.size() > 1) {
+        AppendMenuW(menu, MF_STRING, CMD_CLOSE_ALL, L"关闭全部贴图");
+    }
+
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, ptScreen.x, ptScreen.y, 0, hwnd_, nullptr);
+    DestroyMenu(menu);
+
+    switch (cmd) {
+    case CMD_COPY:
+        ClipboardUtil::CopyImage(pixels_, hwnd_);
+        toast_.Show(L"已复制到剪贴板");
+        SetTimer(hwnd_, kToastTimerId, 1800, nullptr);
+        Render();
+        break;
+    case CMD_OCR:
+        RunOcrAndCopy();
+        break;
+    case CMD_SAVE:
+        SaveImageDialog();
+        break;
+    case CMD_EDIT:
+        if (onOpenEditor_) onOpenEditor_(pixels_);
+        break;
+    case CMD_RESET_SCALE:
+        collapsed_ = false;
+        scale_ = 1.0f;
+        UpdateWindowSize();
+        break;
+    case CMD_RESET_OPACITY:
+        opacity_ = 255;
+        SetLayeredWindowAttributes(hwnd_, 0, opacity_, LWA_ALPHA);
+        break;
+    case CMD_COLLAPSE:
+        collapsed_ = !collapsed_;
+        UpdateWindowSize();
+        break;
+    case CMD_CLOSE:
+        DestroyWindow(hwnd_);
+        break;
+    case CMD_CLOSE_ALL:
+        CloseAll();
+        break;
+    default:
+        break;
+    }
+}
+
+LRESULT CALLBACK PinWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    PinWindow* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        self = static_cast<PinWindow*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+        self->hwnd_ = hwnd;
+    } else {
+        self = reinterpret_cast<PinWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+    if (self) return self->HandleMessage(msg, wp, lp);
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+LRESULT PinWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+    case WM_PAINT: {
+        PAINTSTRUCT ps{};
+        BeginPaint(hwnd_, &ps);
+        Render();
+        EndPaint(hwnd_, &ps);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_LBUTTONDOWN: {
+        dragging_ = true;
+        SetCapture(hwnd_);
+        POINT pt{};
+        GetCursorPos(&pt);
+        RECT rc{};
+        GetWindowRect(hwnd_, &rc);
+        dragOffset_ = { pt.x - rc.left, pt.y - rc.top };
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if (!hovered_) {
+            hovered_ = true;
+            TRACKMOUSEEVENT tme{ sizeof(tme), TME_LEAVE, hwnd_, 0 };
+            TrackMouseEvent(&tme);
+            Render();
+        }
+        if (dragging_) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            SetWindowPos(hwnd_, HWND_TOPMOST, pt.x - dragOffset_.x, pt.y - dragOffset_.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONUP:
+        if (dragging_) {
+            dragging_ = false;
+            ReleaseCapture();
+        }
+        return 0;
+
+    case WM_MOUSELEAVE:
+        hovered_ = false;
+        Render();
+        return 0;
+
+    case WM_LBUTTONDBLCLK:
+        collapsed_ = !collapsed_;
+        UpdateWindowSize();
+        return 0;
+
+    case WM_RBUTTONUP: {
+        POINT pt{};
+        GetCursorPos(&pt);
+        ShowContextMenu(pt);
+        return 0;
+    }
+
+    case WM_MOUSEWHEEL: {
+        int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (ctrl) {
+            int next = static_cast<int>(opacity_) + (delta > 0 ? 18 : -18);
+            opacity_ = static_cast<BYTE>(Clamp(next, 50, 255));
+            SetLayeredWindowAttributes(hwnd_, 0, opacity_, LWA_ALPHA);
+            wchar_t buf[32]{};
+            swprintf_s(buf, L"透明度 %d%%", static_cast<int>(std::lround(opacity_ * 100.0 / 255.0)));
+            toast_.Show(buf, 1100);
+            SetTimer(hwnd_, kToastTimerId, 1200, nullptr);
+            Render();
+        } else if (!collapsed_) {
+            float factor = (delta > 0) ? 1.1f : (1.0f / 1.1f);
+            scale_ = Clamp(scale_ * factor, 0.15f, 5.0f);
+            UpdateWindowSize();
+        }
+        return 0;
+    }
+
+    case WM_KEYDOWN: {
+        bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (wp == VK_ESCAPE) {
+            DestroyWindow(hwnd_);
+            return 0;
+        }
+        if (ctrl && wp == 'C') {
+            ClipboardUtil::CopyImage(pixels_, hwnd_);
+            toast_.Show(L"已复制到剪贴板");
+            SetTimer(hwnd_, kToastTimerId, 1800, nullptr);
+            Render();
+            return 0;
+        }
+        if (ctrl && wp == 'S') {
+            SaveImageDialog();
+            return 0;
+        }
+        if (wp == 'O') {
+            RunOcrAndCopy();
+            return 0;
+        }
+        break;
+    }
+
+    case WM_TIMER:
+        if (wp == kToastTimerId) {
+            KillTimer(hwnd_, kToastTimerId);
+            Render();
+        }
+        return 0;
+
+    case WM_DESTROY: {
+        bitmap_.Reset();
+        d2d_.Shutdown();
+        pixels_.Clear();
+        g_pinWindows.erase(std::remove(g_pinWindows.begin(), g_pinWindows.end(), hwnd_), g_pinWindows.end());
+        auto cb = std::move(onClosed_);
+        SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
+        delete this;
+        if (cb) cb();
+        return 0;
+    }
+    }
+    return DefWindowProcW(hwnd_, msg, wp, lp);
+}
+
+} // namespace lite

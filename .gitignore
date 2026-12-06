@@ -1,0 +1,27 @@
+# Build outputs & release staging
+build/
+dist/
+selftest_*/
+
+# Local developer overrides & personal scripts
+*.local.ps1
+*.local.cmd
+启动LiteWinTools.cmd
+
+# Prebuilt model binaries (downloaded via tools/download_ocr_models.ps1)
+*.onnx
+*.dll
+*.nupkg
+
+# IDE & OS
+.vs/
+.vscode/
+*.user
+*.suo
+*.pdb
+*.obj
+*.lib
+*.exp
+*.ilk
+Thumbs.db
+.DS_Store

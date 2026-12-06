@@ -1,0 +1,140 @@
+#pragma once
+
+#include "core/Common.h"
+#include "core/D2DContext.h"
+#include "core/FluentUI.h"
+#include "core/OcrEngine.h"
+#include "core/Settings.h"
+#include "photos/FolderScanner.h"
+#include "photos/ImagePipeline.h"
+#include "photos/FilmstripBar.h"
+#include "photos/InfoPanel.h"
+#include <d2d1svg.h>
+
+namespace lite {
+
+class ViewerWindow {
+public:
+    bool Create(HINSTANCE hInst, const std::wstring& initialPath = L"");
+    int RunMessageLoop();
+    HWND Hwnd() const noexcept { return hwnd_; }
+    void ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit);
+
+private:
+    void LoadPath(const std::wstring& path);
+    void LoadFromClipboard();
+    void LoadCurrentEntry();
+    void UploadCurrentFrameGpu();
+    void RebuildSvgDoc();
+    void LoadCompareSecondImage();
+
+    void LayoutUI();
+    RectF GetViewportRect() const;
+    RectF GetImageScreenRect(int orientedW, int orientedH) const;
+    void FitToWindow();
+    void ZoomToActual();
+    void ZoomAtPoint(float factor, PointF screenPt);
+    void Navigate(int delta);
+    void StepAnimFrame(int delta);
+    void UpdateAnimTimer();
+
+    void Render();
+    void RenderSingleImage(const RectF& vp, const ThemePalette& pal, float dpi);
+    void RenderCompareImages(const RectF& vp, const ThemePalette& pal, float dpi);
+    void RenderMinimap(const RectF& vp, const RectF& imgRc, const ThemePalette& pal, float dpi);
+    void RenderEditPanel(const RectF& panelRc, const ThemePalette& pal, float dpi);
+    void RenderAnimBar(const RectF& vp, const ThemePalette& pal, float dpi);
+
+    void HandleCommand(int cmd);
+    void ShowContextMenu(POINT ptScreen);
+    void OpenFileDialog();
+    void SaveEdited(bool saveAsCopy, int resizeW = 0, int resizeH = 0);
+    void ExportCurrentFramePng();
+    void DeleteCurrentToRecycleBin();
+    void SetAsDesktopWallpaper();
+    void ToggleFullscreen();
+    void ToggleSlideshow();
+    void RunOcr(bool forceReRun = false);
+    void ApplyCropAspect(float aspect);
+
+    static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
+
+    HWND hwnd_ = nullptr;
+    HINSTANCE hInst_ = nullptr;
+    D2DContext d2d_;
+    PhotosSettings settings_;
+    FolderScanner scanner_;
+    FilmstripBar filmstrip_;
+
+    // Current image & GPU assets
+    std::shared_ptr<DecodedImage> currentImg_;
+    ComPtr<ID2D1Bitmap1> currentBmp_;
+    ComPtr<ID2D1SvgDocument> svgDoc_;
+    ImageHistogram currentHist_;
+    int currentFrameIdx_ = 0;
+    bool animPlaying_ = true;
+    float animSpeed_ = 1.0f;
+
+    // Compare mode second image
+    bool compareMode_ = false;
+    std::shared_ptr<DecodedImage> compareImg_;
+    ComPtr<ID2D1Bitmap1> compareBmp_;
+
+    // Viewport camera
+    float zoom_ = 1.0f;
+    bool fitMode_ = true;
+    PointF pan_{ 0.0f, 0.0f };
+    bool panning_ = false;
+    bool draggingMinimap_ = false;
+    POINT lastDragPt_{};
+    RectF minimapRect_{};
+
+    // Edit mode & GPU pipeline
+    bool editMode_ = false;
+    bool compareOriginalHold_ = false;
+    EditParams editParams_;
+    std::vector<UISlider> editSliders_;
+    std::vector<UIButton> editButtons_;
+    int activeSliderIdx_ = -1;
+    int hoveredSliderIdx_ = -1;
+    bool draggingCrop_ = false;
+    int cropDragCorner_ = -1; // 0:TL 1:TR 2:BR 3:BL 4:move
+    PointF cropDragStart_{};
+    RectF cropDragOrig_{};
+
+    // OCR overlay
+    bool ocrActive_ = false;
+    OcrResult ocrResult_;
+    OcrTier ocrTier_ = OcrTier::Auto;
+
+    // Modes & chrome
+    bool fullscreen_ = false;
+    WINDOWPLACEMENT savedPlacement_{ sizeof(WINDOWPLACEMENT) };
+    DWORD savedStyle_ = 0;
+    bool slideshow_ = false;
+    bool showInfoPanel_ = false;
+    bool showFilmstrip_ = true;
+    bool uiVisibleInFs_ = true;
+    ULONGLONG lastMouseMoveTick_ = 0;
+
+    // UI hit-test state
+    std::vector<UIButton> topButtons_;
+    std::vector<UIButton> animButtons_;
+    RectF prevNavRect_{};
+    RectF nextNavRect_{};
+    RectF filmstripRect_{};
+    RectF rightPanelRect_{};
+    int hoveredTopBtn_ = -1;
+    int pressedTopBtn_ = -1;
+    int hoveredEditBtn_ = -1;
+    int pressedEditBtn_ = -1;
+    int hoveredAnimBtn_ = -1;
+    int hoveredFilmIdx_ = -1;
+    PointF mousePos_{};
+    ToastState toast_;
+    std::wstring verifyOutPng_;
+    bool verifyPending_ = false;
+};
+
+} // namespace lite
