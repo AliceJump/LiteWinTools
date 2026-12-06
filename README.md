@@ -148,13 +148,13 @@ ApiTimeoutMs=30000
 ### 构建步骤
 ```powershell
 # 1. 编译 LiteCore.lib + LiteSnip.exe + LitePhotos.exe (Release x64)
-powershell -NoProfile -ExecutionPolicy Bypass -File .uild.ps1 -Target All -Config Release
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -Target All -Config Release
 
-# 2.（可选）下载并校验 Tier B 离线推理所需的 ONNX Runtime 1.20.1 与 PP-OCRv4 Mobile 模型至 buildin\models\ocr
-powershell -NoProfile -ExecutionPolicy Bypass -File .	ools\download_ocr_models.ps1
+# 2.（可选）下载并校验 Tier B 离线推理所需的 ONNX Runtime 1.20.1 与 PP-OCRv4 Mobile 模型至 build\bin\models\ocr
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\download_ocr_models.ps1
 
 # 3. 运行全链路自动化功能与内存基准验证套件（常驻内存/DLL 隔离断言、A/B/D 三层 OCR、7 格式编解码、MP4 录屏与真实 GUI 退出归零）
-powershell -NoProfile -ExecutionPolicy Bypass -File .	estserify_suite.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tests\verify_suite.ps1
 ```
 
 若使用自定义便携版 MSVC 工具链，可通过 `-VcVars <path-to-vcvars.cmd>` 参数、环境变量 `LITEWINTOOLS_VCVARS` 或仓库根目录下的本地 `build.local.ps1`（已被 `.gitignore` 忽略）指定初始化脚本。
