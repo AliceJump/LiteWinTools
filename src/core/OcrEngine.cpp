@@ -20,8 +20,9 @@ namespace lite {
 namespace {
 
 constexpr uint32_t kOcrInMagic  = 0x4C4F4353; // 'LOCS'
-constexpr uint32_t kOcrOutMagic = 0x4C4F5532; // 'LOU2'
+constexpr uint32_t kOcrOutMagic = 0x4C4F5533; // 'LOU3'
 constexpr size_t   kOcrOutMapBytes = 4 * 1024 * 1024; // 4 MB result buffer
+std::atomic<uint64_t> g_ocrMapSeq{ 0 };
 
 struct OcrInHeader {
     uint32_t magic;
@@ -98,14 +99,17 @@ bool SerializeResult(const OcrResult& res, uint8_t* dst, size_t cap) {
     ByteWriter w(dst, cap);
     if (!w.Write(kOcrOutMagic)) return false;
     uint32_t ok = res.success ? 1u : 0u;
+    uint32_t accBounds = res.hasAccurateBounds ? 1u : 0u;
     uint32_t tier = static_cast<uint32_t>(res.tierUsed);
     if (!w.Write(ok)) return false;
+    if (!w.Write(accBounds)) return false;
     if (!w.Write(tier)) return false;
     if (!w.Write(res.elapsedMs)) return false;
     if (!w.WriteStr(res.engineName)) return false;
     if (!w.WriteStr(res.languageUsed)) return false;
     if (!w.WriteStr(res.fullText)) return false;
     if (!w.WriteStr(res.errorMessage)) return false;
+    if (!w.WriteStr(res.fallbackNote)) return false;
     uint32_t lineCount = static_cast<uint32_t>(res.lines.size());
     if (!w.Write(lineCount)) return false;
     for (const auto& ln : res.lines) {
@@ -123,17 +127,20 @@ bool SerializeResult(const OcrResult& res, uint8_t* dst, size_t cap) {
 
 bool DeserializeResult(const uint8_t* src, size_t cap, OcrResult& out) {
     ByteReader r(src, cap);
-    uint32_t magic = 0, ok = 0, tier = 1;
+    uint32_t magic = 0, ok = 0, accBounds = 1, tier = 1;
     if (!r.Read(magic) || magic != kOcrOutMagic) return false;
     if (!r.Read(ok)) return false;
+    if (!r.Read(accBounds)) return false;
     if (!r.Read(tier)) return false;
     if (!r.Read(out.elapsedMs)) return false;
     out.success = (ok != 0);
+    out.hasAccurateBounds = (accBounds != 0);
     out.tierUsed = static_cast<OcrTier>(Clamp<uint32_t>(tier, 0, 3));
     if (!r.ReadStr(out.engineName)) return false;
     if (!r.ReadStr(out.languageUsed)) return false;
     if (!r.ReadStr(out.fullText)) return false;
     if (!r.ReadStr(out.errorMessage)) return false;
+    if (!r.ReadStr(out.fallbackNote)) return false;
     uint32_t lineCount = 0;
     if (!r.Read(lineCount) || lineCount > 100000) return false;
     out.lines.resize(lineCount);
@@ -293,10 +300,11 @@ std::wstring OcrEngine::CleanCjkSpaces(const std::wstring& text) {
     out.reserve(text.size());
     for (size_t i = 0; i < text.size(); ++i) {
         wchar_t ch = text[i];
-        if (ch == L' ' && !out.empty() && i + 1 < text.size()) {
-            wchar_t prev = out.back();
-            wchar_t next = text[i + 1];
-            if (IsCjkOrFullwidthChar(prev) && IsCjkOrFullwidthChar(next)) {
+        if (ch == L' ' && !out.empty()) {
+            size_t j = i;
+            while (j < text.size() && text[j] == L' ') ++j;
+            if (j < text.size() && IsCjkOrFullwidthChar(out.back()) && IsCjkOrFullwidthChar(text[j])) {
+                i = j - 1; // skip the entire space run between CJK / fullwidth chars
                 continue;
             }
         }
@@ -335,20 +343,28 @@ OcrResult OcrEngine::RecognizeInProcess(const PixelBuffer& img, const OcrOptions
         res = OcrVisionApi::Recognize(img, opts);
     } else {
         // Auto (DBA fallback): D (Vision API) -> B (Offline PP-OCRv4) -> A (Windows Native)
+        std::wstring fallbackNote;
         if (!opts.apiUrl.empty()) {
             OcrResult resD = OcrVisionApi::Recognize(img, opts);
             if (resD.success && !resD.fullText.empty()) {
                 res = std::move(resD);
+            } else if (!resD.success && !resD.errorMessage.empty()) {
+                fallbackNote = L"视觉API异常已自动回退: " + resD.errorMessage;
             }
         }
         if ((!res.success || res.fullText.empty()) && OcrOnnx::IsAvailable(opts.modelDir)) {
             OcrResult resB = OcrOnnx::Recognize(img, opts.modelDir);
             if (resB.success && !resB.fullText.empty()) {
                 res = std::move(resB);
+            } else if (!resB.success && fallbackNote.empty() && !resB.errorMessage.empty()) {
+                fallbackNote = L"离线PP-OCRv4回退系统快识: " + resB.errorMessage;
             }
         }
         if (!res.success || res.fullText.empty()) {
             res = RecognizeWinRtTierA(img, opts.preferredLang, opts.cleanCjkSpaces);
+        }
+        if (!fallbackNote.empty() && res.fallbackNote.empty()) {
+            res.fallbackNote = std::move(fallbackNote);
         }
     }
 
@@ -363,18 +379,22 @@ OcrResult OcrEngine::RecognizeInProcess(const PixelBuffer& img, const std::wstri
     return RecognizeInProcess(img, opts);
 }
 
-OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const OcrOptions& opts) {
+OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const OcrOptions& opts, const std::atomic<bool>* cancelFlag) {
     OcrResult res{};
     if (!img.Valid()) {
         res.errorMessage = L"无效的图像数据";
         return res;
     }
+    if (cancelFlag && cancelFlag->load()) {
+        res.errorMessage = L"已取消识别";
+        return res;
+    }
 
     DWORD pid = GetCurrentProcessId();
-    ULONGLONG tick = GetTickCount64();
+    uint64_t seq = ++g_ocrMapSeq;
     wchar_t inName[128]{}, outName[128]{};
-    swprintf_s(inName, L"Local\\LiteOcrIn_%lu_%llu", pid, tick);
-    swprintf_s(outName, L"Local\\LiteOcrOut_%lu_%llu", pid, tick);
+    swprintf_s(inName, L"Local\\LiteOcrIn_%lu_%llu", pid, seq);
+    swprintf_s(outName, L"Local\\LiteOcrOut_%lu_%llu", pid, seq);
 
     size_t optBytes =
         MeasureStrBytes(opts.preferredLang) +
@@ -434,7 +454,24 @@ OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const OcrOptions&
     }
 
     DWORD waitMs = std::max<DWORD>(25000, static_cast<DWORD>(opts.apiTimeoutMs) + 5000);
-    DWORD wait = WaitForSingleObject(pi.hProcess, waitMs);
+    ULONGLONG startTick = GetTickCount64();
+    DWORD wait = WAIT_TIMEOUT;
+    for (;;) {
+        if (cancelFlag && cancelFlag->load()) {
+            TerminateProcess(pi.hProcess, 2);
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+            res.errorMessage = L"已取消识别";
+            return res;
+        }
+        ULONGLONG elapsed = GetTickCount64() - startTick;
+        if (elapsed >= waitMs) break;
+        DWORD slice = cancelFlag ? std::min<DWORD>(50, static_cast<DWORD>(waitMs - elapsed))
+                                 : static_cast<DWORD>(waitMs - elapsed);
+        wait = WaitForSingleObject(pi.hProcess, slice);
+        if (wait == WAIT_OBJECT_0 || wait == WAIT_FAILED) break;
+    }
+
     if (wait != WAIT_OBJECT_0) {
         TerminateProcess(pi.hProcess, 1);
         CloseHandle(pi.hThread);
@@ -442,6 +479,8 @@ OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const OcrOptions&
         res.errorMessage = L"OCR 子进程超时";
         return res;
     }
+    DWORD exitCode = 0;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
 
@@ -454,15 +493,15 @@ OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const OcrOptions&
     UnmapViewOfFile(outPtr);
     if (!ok) {
         res.success = false;
-        res.errorMessage = L"OCR 结果反序列化失败";
+        res.errorMessage = L"OCR 子进程异常退出 (exit=" + std::to_wstring(exitCode) + L")";
     }
     return res;
 }
 
-OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const std::wstring& preferredLang) {
+OcrResult OcrEngine::RecognizeIsolated(const PixelBuffer& img, const std::wstring& preferredLang, const std::atomic<bool>* cancelFlag) {
     OcrOptions opts = OcrOptions::FromConfig(SettingsStore::LoadOcr());
     if (!preferredLang.empty()) opts.preferredLang = preferredLang;
-    return RecognizeIsolated(img, opts);
+    return RecognizeIsolated(img, opts, cancelFlag);
 }
 
 int OcrEngine::RunWorkerProcess(const std::wstring& inMapName, const std::wstring& outMapName) {
@@ -509,7 +548,13 @@ int OcrEngine::RunWorkerProcess(const std::wstring& inMapName, const std::wstrin
 
     void* outPtr = MapViewOfFile(hOutMap.h, FILE_MAP_WRITE, 0, 0, kOcrOutMapBytes);
     if (!outPtr) return 6;
-    SerializeResult(res, static_cast<uint8_t*>(outPtr), kOcrOutMapBytes);
+    if (!SerializeResult(res, static_cast<uint8_t*>(outPtr), kOcrOutMapBytes)) {
+        // Fallback: drop per-word bounds if dense result exceeds 4MB buffer
+        res.lines.clear();
+        res.hasAccurateBounds = false;
+        if (res.fullText.size() > 500000) res.fullText.resize(500000);
+        SerializeResult(res, static_cast<uint8_t*>(outPtr), kOcrOutMapBytes);
+    }
     UnmapViewOfFile(outPtr);
     return res.success ? 0 : 1;
 }

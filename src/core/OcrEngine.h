@@ -2,6 +2,7 @@
 
 #include "core/Common.h"
 #include "core/Settings.h"
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -46,20 +47,22 @@ struct OcrOptions {
 
 struct OcrResult {
     bool success = false;
+    bool hasAccurateBounds = true;
     OcrTier tierUsed = OcrTier::TierA_WinNative;
     uint32_t elapsedMs = 0;
     std::wstring engineName;
     std::wstring languageUsed;
     std::wstring fullText;
     std::wstring errorMessage;
+    std::wstring fallbackNote;
     std::vector<OcrLine> lines;
 };
 
 class OcrEngine {
 public:
     // Executes OCR in an isolated short-lived child process (`--ocr-worker`) so host retains 0 MB of OCR models
-    static OcrResult RecognizeIsolated(const PixelBuffer& img, const OcrOptions& opts);
-    static OcrResult RecognizeIsolated(const PixelBuffer& img, const std::wstring& preferredLang = L"zh-Hans-CN");
+    static OcrResult RecognizeIsolated(const PixelBuffer& img, const OcrOptions& opts, const std::atomic<bool>* cancelFlag = nullptr);
+    static OcrResult RecognizeIsolated(const PixelBuffer& img, const std::wstring& preferredLang = L"zh-Hans-CN", const std::atomic<bool>* cancelFlag = nullptr);
 
     // Executes OCR directly in-process (used inside worker or direct self-test)
     static OcrResult RecognizeInProcess(const PixelBuffer& img, const OcrOptions& opts);

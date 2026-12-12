@@ -18,6 +18,10 @@ bool D2DContext::Initialize(HWND hwnd, uint32_t width, uint32_t height) {
 }
 
 void D2DContext::Shutdown() {
+    textFormatCache_.clear();
+    roundSolidStroke_.Reset();
+    roundDashedStroke_.Reset();
+    lassoDashedStroke_.Reset();
     solidBrush_.Reset();
     ReleaseSwapChainTarget();
     swapChain_.Reset();
@@ -99,6 +103,7 @@ bool D2DContext::CreateDeviceResources() {
     d2dCtx_->SetDpi(96.0f, 96.0f);
     d2dCtx_->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
     d2dCtx_->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+    ++deviceGeneration_;
     return true;
 }
 
@@ -237,6 +242,41 @@ ID2D1SolidColorBrush* D2DContext::SolidBrush(const ColorF& c) {
     return solidBrush_.Get();
 }
 
+ID2D1StrokeStyle* D2DContext::RoundSolidStroke() {
+    if (!d2dFactory_) return nullptr;
+    if (!roundSolidStroke_) {
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
+        d2dFactory_->CreateStrokeStyle(props, nullptr, 0, roundSolidStroke_.ReleaseAndGetAddressOf());
+    }
+    return roundSolidStroke_.Get();
+}
+
+ID2D1StrokeStyle* D2DContext::RoundDashedStroke() {
+    if (!d2dFactory_) return nullptr;
+    if (!roundDashedStroke_) {
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
+        float dashes[] = { 2.2f, 2.2f };
+        d2dFactory_->CreateStrokeStyle(props, dashes, 2, roundDashedStroke_.ReleaseAndGetAddressOf());
+    }
+    return roundDashedStroke_.Get();
+}
+
+ID2D1StrokeStyle* D2DContext::LassoDashedStroke() {
+    if (!d2dFactory_) return nullptr;
+    if (!lassoDashedStroke_) {
+        D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_CUSTOM, 0.0f);
+        float dashes[] = { 3.0f, 3.0f };
+        d2dFactory_->CreateStrokeStyle(props, dashes, 2, lassoDashedStroke_.ReleaseAndGetAddressOf());
+    }
+    return lassoDashedStroke_.Get();
+}
+
 ComPtr<IDWriteTextFormat> D2DContext::CreateTextFormat(
     float fontSizePx,
     DWRITE_FONT_WEIGHT weight,
@@ -253,6 +293,39 @@ ComPtr<IDWriteTextFormat> D2DContext::CreateTextFormat(
         fmt->SetParagraphAlignment(palign);
     }
     return fmt;
+}
+
+IDWriteTextFormat* D2DContext::GetCachedTextFormat(
+    float fontSizePx,
+    DWRITE_FONT_WEIGHT weight,
+    DWRITE_TEXT_ALIGNMENT align,
+    DWRITE_PARAGRAPH_ALIGNMENT palign,
+    bool ellipsis,
+    const wchar_t* family) {
+    if (!dwrite_) return nullptr;
+    int szKey = std::max(4, static_cast<int>(std::lround(fontSizePx * 4.0f)));
+    const wchar_t* fam = (family && *family) ? family : L"Segoe UI";
+    for (auto& e : textFormatCache_) {
+        if (e.sizeQuarterPx == szKey && e.weight == weight && e.align == align &&
+            e.palign == palign && e.ellipsis == ellipsis && e.family == fam) {
+            return e.format.Get();
+        }
+    }
+    auto fmt = CreateTextFormat(static_cast<float>(szKey) * 0.25f, weight, align, palign, fam);
+    if (!fmt) return nullptr;
+    if (ellipsis) {
+        DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
+        ComPtr<IDWriteInlineObject> ellip;
+        dwrite_->CreateEllipsisTrimmingSign(fmt.Get(), ellip.ReleaseAndGetAddressOf());
+        fmt->SetTrimming(&trim, ellip.Get());
+        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+    }
+    if (textFormatCache_.size() >= 64) {
+        textFormatCache_.erase(textFormatCache_.begin());
+    }
+    IDWriteTextFormat* raw = fmt.Get();
+    textFormatCache_.push_back({ szKey, weight, align, palign, ellipsis, fam, std::move(fmt) });
+    return raw;
 }
 
 ComPtr<ID2D1Bitmap1> D2DContext::CreateBitmapFromPixels(const PixelBuffer& pb) {
@@ -358,27 +431,20 @@ void D2DContext::DrawTextSimple(
     DWRITE_PARAGRAPH_ALIGNMENT palign,
     bool ellipsis) {
     if (!d2dCtx_ || text.empty()) return;
-    auto fmt = CreateTextFormat(fontSizePx, weight, align, palign);
+    auto* fmt = GetCachedTextFormat(fontSizePx, weight, align, palign, ellipsis);
     if (!fmt) return;
-    if (ellipsis) {
-        DWRITE_TRIMMING trim{ DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0 };
-        ComPtr<IDWriteInlineObject> ellip;
-        dwrite_->CreateEllipsisTrimmingSign(fmt.Get(), ellip.ReleaseAndGetAddressOf());
-        fmt->SetTrimming(&trim, ellip.Get());
-        fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-    }
     d2dCtx_->DrawText(
         text.data(), static_cast<UINT32>(text.size()),
-        fmt.Get(), ToD2D(rect), SolidBrush(color),
+        fmt, ToD2D(rect), SolidBrush(color),
         D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
 PointF D2DContext::MeasureText(std::wstring_view text, float fontSizePx, DWRITE_FONT_WEIGHT weight, float maxWidth) {
     if (!dwrite_ || text.empty()) return { 0.0f, fontSizePx };
-    auto fmt = CreateTextFormat(fontSizePx, weight, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+    auto* fmt = GetCachedTextFormat(fontSizePx, weight, DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
     if (!fmt) return { 0.0f, fontSizePx };
     ComPtr<IDWriteTextLayout> layout;
-    dwrite_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), fmt.Get(), maxWidth, 10000.0f, layout.ReleaseAndGetAddressOf());
+    dwrite_->CreateTextLayout(text.data(), static_cast<UINT32>(text.size()), fmt, maxWidth, 10000.0f, layout.ReleaseAndGetAddressOf());
     if (!layout) return { 0.0f, fontSizePx };
     DWRITE_TEXT_METRICS tm{};
     layout->GetMetrics(&tm);

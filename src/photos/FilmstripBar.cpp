@@ -1,5 +1,6 @@
 #include "photos/FilmstripBar.h"
 #include "core/ImageCodec.h"
+#include <shlwapi.h>
 #include <algorithm>
 #include <cmath>
 
@@ -20,7 +21,7 @@ FilmstripBar::~FilmstripBar() {
 }
 
 void FilmstripBar::Shutdown() {
-    ownerHwnd_ = nullptr;
+    ownerHwnd_.store(nullptr);
     {
         std::lock_guard<std::mutex> lk(mutex_);
         stop_ = true;
@@ -39,10 +40,26 @@ void FilmstripBar::ResetForFolder() {
     scrollX_ = 0.0f;
 }
 
+void FilmstripBar::InvalidatePath(const std::wstring& path) {
+    std::lock_guard<std::mutex> lk(mutex_);
+    auto it = cache_.find(path);
+    if (it != cache_.end()) {
+        lruOrder_.erase(it->second.second);
+        cache_.erase(it);
+    }
+}
+
 void FilmstripBar::ReleaseGpuResources() {
     std::lock_guard<std::mutex> lk(mutex_);
-    for (auto& kv : cache_) {
-        kv.second.first.gpuBitmap.Reset();
+    // Evict entries that no longer have CPU/SVG source so they re-request cleanly after D2D device lost
+    for (auto it = cache_.begin(); it != cache_.end(); ) {
+        it->second.first.gpuBitmap.Reset();
+        if (!it->second.first.cpuPixels.Valid() && it->second.first.svgUtf8.empty() && !it->second.first.failed) {
+            lruOrder_.erase(it->second.second);
+            it = cache_.erase(it);
+        } else {
+            ++it;
+        }
     }
 }
 
@@ -105,7 +122,17 @@ void FilmstripBar::WorkerLoop() {
         }
 
         ThumbEntry entry{};
-        if (!ImageCodec::LoadThumbnail(path, 120, entry.cpuPixels)) {
+        auto ext = ImageCodec::GetExtensionLower(path);
+        if (ext == L".svg") {
+            DecodedImage svgDec;
+            if (ImageCodec::LoadImageFile(path, svgDec, 120, false) && svgDec.isSvg && !svgDec.svgUtf8.empty()) {
+                entry.svgUtf8 = std::move(svgDec.svgUtf8);
+                entry.svgW = std::max(1, svgDec.Width());
+                entry.svgH = std::max(1, svgDec.Height());
+            } else {
+                entry.failed = true;
+            }
+        } else if (!ImageCodec::LoadThumbnail(path, 120, entry.cpuPixels)) {
             entry.failed = true;
         }
 
@@ -117,8 +144,9 @@ void FilmstripBar::WorkerLoop() {
                 EvictIfNeededLocked();
             }
         }
-        if (ownerHwnd_ && IsWindow(ownerHwnd_)) {
-            PostMessageW(ownerHwnd_, WM_FILMSTRIP_THUMB_READY, 0, 0);
+        HWND owner = ownerHwnd_.load();
+        if (owner && IsWindow(owner)) {
+            PostMessageW(owner, WM_FILMSTRIP_THUMB_READY, 0, 0);
         }
     }
 }
@@ -180,6 +208,43 @@ void FilmstripBar::Render(
                     if (!entry.gpuBitmap && entry.cpuPixels.Valid()) {
                         entry.gpuBitmap = ctx.CreateBitmapFromPixels(entry.cpuPixels);
                         entry.cpuPixels.Clear(); // Free CPU copy immediately after GPU upload!
+                    } else if (!entry.gpuBitmap && !entry.svgUtf8.empty() && ctx.DC()) {
+                        ComPtr<IStream> st;
+                        st.Attach(SHCreateMemStream(
+                            reinterpret_cast<const BYTE*>(entry.svgUtf8.data()),
+                            static_cast<UINT>(entry.svgUtf8.size())));
+                        ComPtr<ID2D1SvgDocument> svgDoc;
+                        if (st && SUCCEEDED(ctx.DC()->CreateSvgDocument(
+                                st.Get(),
+                                D2D1::SizeF(static_cast<float>(entry.svgW), static_cast<float>(entry.svgH)),
+                                svgDoc.ReleaseAndGetAddressOf())) && svgDoc) {
+                            double sc = 120.0 / static_cast<double>(std::max(entry.svgW, entry.svgH));
+                            int tw = std::max(1, static_cast<int>(std::lround(entry.svgW * sc)));
+                            int th = std::max(1, static_cast<int>(std::lround(entry.svgH * sc)));
+                            // Rasterize via a separate offscreen D2D bitmap target directly inside BeginDraw is unsafe;
+                            // create compatible render target so we don't nest BeginDraw on main DC!
+                            ComPtr<ID2D1BitmapRenderTarget> compatRt;
+                            if (SUCCEEDED(ctx.DC()->CreateCompatibleRenderTarget(
+                                    D2D1::SizeF(static_cast<float>(tw), static_cast<float>(th)),
+                                    compatRt.ReleaseAndGetAddressOf())) && compatRt) {
+                                ComPtr<ID2D1DeviceContext5> compatDc5;
+                                if (SUCCEEDED(compatRt.As(compatDc5)) && compatDc5) {
+                                    compatDc5->BeginDraw();
+                                    compatDc5->Clear(D2D1::ColorF(0, 0, 0, 0));
+                                    compatDc5->SetTransform(D2D1::Matrix3x2F::Scale(static_cast<float>(sc), static_cast<float>(sc)));
+                                    compatDc5->DrawSvgDocument(svgDoc.Get());
+                                    if (SUCCEEDED(compatDc5->EndDraw())) {
+                                        ComPtr<ID2D1Bitmap> outBmp;
+                                        if (SUCCEEDED(compatRt->GetBitmap(outBmp.ReleaseAndGetAddressOf())) && outBmp) {
+                                            outBmp.As(entry.gpuBitmap);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        entry.svgUtf8.clear();
+                        entry.svgUtf8.shrink_to_fit();
+                        if (!entry.gpuBitmap) entry.failed = true;
                     }
                     bmp = entry.gpuBitmap;
                 }

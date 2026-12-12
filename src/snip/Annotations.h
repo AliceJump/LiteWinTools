@@ -30,6 +30,8 @@ struct AnnotationItem {
     ColorF color = ColorF::FromHex(0xFF3B30, 1.0f);
     float strokeWidth = 3.0f;
     float fontSize = 20.0f;
+    float measuredW = 0.0f;
+    float measuredH = 0.0f;
     int stepNumber = 1;
     bool filled = false;
     std::wstring text;
@@ -40,11 +42,12 @@ struct AnnotationItem {
 
 class AnnotationStore {
 public:
+    void PushUndoSnapshot();
     void Add(AnnotationItem item);
     bool Undo();
     bool Redo();
-    bool CanUndo() const noexcept { return !items_.empty(); }
-    bool CanRedo() const noexcept { return !redoStack_.empty(); }
+    bool CanUndo() const noexcept { return !undoHistory_.empty(); }
+    bool CanRedo() const noexcept { return !redoHistory_.empty(); }
     void Clear();
 
     int NextStepNumber() const;
@@ -75,7 +78,8 @@ public:
 
 private:
     std::vector<AnnotationItem> items_;
-    std::vector<AnnotationItem> redoStack_;
+    std::vector<std::vector<AnnotationItem>> undoHistory_;
+    std::vector<std::vector<AnnotationItem>> redoHistory_;
 };
 
 } // namespace lite

@@ -10,6 +10,9 @@
 #include "photos/FilmstripBar.h"
 #include "photos/InfoPanel.h"
 #include <d2d1svg.h>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 namespace lite {
 
@@ -21,12 +24,17 @@ public:
     void ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit);
 
 private:
+    void EnsureDeviceResources();
+    void InvalidateColorChain() noexcept { colorChainDirty_ = true; cachedColorChain_ = {}; }
+    bool ConfirmDiscardEdits();
     void LoadPath(const std::wstring& path);
     void LoadFromClipboard();
     void LoadCurrentEntry();
     void UploadCurrentFrameGpu();
     void RebuildSvgDoc();
-    void LoadCompareSecondImage();
+    void RebuildCompareSvgDoc();
+    void LoadCompareSecondImage(const std::wstring& explicitPath = L"");
+    void PickCompareImageDialog();
 
     void LayoutUI();
     RectF GetViewportRect() const;
@@ -54,6 +62,7 @@ private:
     void SetAsDesktopWallpaper();
     void ToggleFullscreen();
     void ToggleSlideshow();
+    void CancelOcrWorker();
     void RunOcr(bool forceReRun = false);
     void ApplyCropAspect(float aspect);
 
@@ -63,6 +72,7 @@ private:
     HWND hwnd_ = nullptr;
     HINSTANCE hInst_ = nullptr;
     D2DContext d2d_;
+    uint64_t gpuGen_ = 0;
     PhotosSettings settings_;
     FolderScanner scanner_;
     FilmstripBar filmstrip_;
@@ -71,6 +81,8 @@ private:
     std::shared_ptr<DecodedImage> currentImg_;
     ComPtr<ID2D1Bitmap1> currentBmp_;
     ComPtr<ID2D1SvgDocument> svgDoc_;
+    ImagePipeline::EffectChain cachedColorChain_;
+    bool colorChainDirty_ = true;
     ImageHistogram currentHist_;
     int currentFrameIdx_ = 0;
     bool animPlaying_ = true;
@@ -78,8 +90,10 @@ private:
 
     // Compare mode second image
     bool compareMode_ = false;
+    std::wstring compareCustomPath_;
     std::shared_ptr<DecodedImage> compareImg_;
     ComPtr<ID2D1Bitmap1> compareBmp_;
+    ComPtr<ID2D1SvgDocument> compareSvgDoc_;
 
     // Viewport camera
     float zoom_ = 1.0f;
@@ -96,6 +110,9 @@ private:
     EditParams editParams_;
     std::vector<UISlider> editSliders_;
     std::vector<UIButton> editButtons_;
+    RectF editSliderClipRect_{};
+    float editScrollY_ = 0.0f;
+    float editMaxScrollY_ = 0.0f;
     int activeSliderIdx_ = -1;
     int hoveredSliderIdx_ = -1;
     bool draggingCrop_ = false;
@@ -103,10 +120,16 @@ private:
     PointF cropDragStart_{};
     RectF cropDragOrig_{};
 
-    // OCR overlay
+    // OCR overlay (async)
     bool ocrActive_ = false;
     OcrResult ocrResult_;
     OcrTier ocrTier_ = OcrTier::Auto;
+    std::atomic<bool> ocrCancel_{ false };
+    uint64_t ocrJobSeq_ = 0;
+    std::mutex ocrMutex_;
+    OcrResult pendingOcrResult_;
+    uint64_t pendingOcrSeq_ = 0;
+    std::thread ocrThread_;
 
     // Modes & chrome
     bool fullscreen_ = false;
@@ -131,6 +154,7 @@ private:
     int pressedEditBtn_ = -1;
     int hoveredAnimBtn_ = -1;
     int hoveredFilmIdx_ = -1;
+    int edgeNavVisualState_ = 0; // bitmask for prev/next edge nav hover/visibility to avoid redundant redraws
     PointF mousePos_{};
     ToastState toast_;
     std::wstring verifyOutPng_;

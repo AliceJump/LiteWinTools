@@ -28,7 +28,11 @@ bool ClipboardUtil::CopyText(std::wstring_view text, HWND owner) {
         static_cast<wchar_t*>(dst)[text.size()] = L'\0';
         GlobalUnlock(hg);
     }
-    SetClipboardData(CF_UNICODETEXT, hg);
+    if (!SetClipboardData(CF_UNICODETEXT, hg)) {
+        GlobalFree(hg);
+        CloseClipboard();
+        return false;
+    }
     CloseClipboard();
     return true;
 }
@@ -148,49 +152,114 @@ bool ClipboardUtil::GetImage(PixelBuffer& outPremul, HWND owner) {
         }
     }
 
-    if (!ok && IsClipboardFormatAvailable(CF_DIB)) {
-        HANDLE h = GetClipboardData(CF_DIB);
-        if (h) {
-            const auto* bih = static_cast<const BITMAPINFOHEADER*>(GlobalLock(h));
-            if (bih && bih->biWidth > 0 && bih->biHeight != 0) {
-                int w = bih->biWidth;
-                int absH = std::abs(bih->biHeight);
-                bool topDown = bih->biHeight < 0;
-                int bpp = bih->biBitCount;
-                if (bpp == 24 || bpp == 32) {
-                    size_t offset = bih->biSize;
-                    if (bih->biCompression == BI_BITFIELDS && bih->biSize == sizeof(BITMAPINFOHEADER))
-                        offset += 12;
-                    const uint8_t* pixels = reinterpret_cast<const uint8_t*>(bih) + offset;
-                    int srcStride = ((w * bpp + 31) / 32) * 4;
+    auto decodeDibHandle = [&](HANDLE h) -> bool {
+        if (!h) return false;
+        size_t totalSz = GlobalSize(h);
+        if (totalSz < sizeof(BITMAPINFOHEADER)) return false;
+        const auto* base = static_cast<const uint8_t*>(GlobalLock(h));
+        if (!base) return false;
+        bool decoded = false;
+        const auto* bih = reinterpret_cast<const BITMAPINFOHEADER*>(base);
+        if (bih->biSize >= sizeof(BITMAPINFOHEADER) && bih->biSize <= totalSz &&
+            bih->biWidth > 0 && bih->biWidth <= 32768 &&
+            bih->biHeight != 0 && bih->biHeight != INT_MIN) {
+            int w = bih->biWidth;
+            int absH = (bih->biHeight < 0) ? -bih->biHeight : bih->biHeight;
+            bool topDown = bih->biHeight < 0;
+            int bpp = bih->biBitCount;
+            DWORD comp = bih->biCompression;
+            if (absH <= 32768 && (bpp == 24 || bpp == 32) && (comp == BI_RGB || comp == BI_BITFIELDS)) {
+                uint64_t offset = bih->biSize;
+                uint32_t rMask = 0x00FF0000u, gMask = 0x0000FF00u, bMask = 0x000000FFu, aMask = 0xFF000000u;
+                if (comp == BI_BITFIELDS) {
+                    if (bih->biSize == sizeof(BITMAPINFOHEADER)) {
+                        if (offset + 12 <= totalSz) {
+                            const auto* masks = reinterpret_cast<const uint32_t*>(base + offset);
+                            rMask = masks[0]; gMask = masks[1]; bMask = masks[2];
+                            aMask = ~(rMask | gMask | bMask);
+                            offset += 12;
+                        } else {
+                            GlobalUnlock(h);
+                            return false;
+                        }
+                    } else if (bih->biSize >= sizeof(BITMAPV4HEADER)) {
+                        const auto* v4 = reinterpret_cast<const BITMAPV4HEADER*>(base);
+                        rMask = v4->bV4RedMask;
+                        gMask = v4->bV4GreenMask;
+                        bMask = v4->bV4BlueMask;
+                        aMask = v4->bV4AlphaMask;
+                    }
+                }
+                if (bih->biClrUsed > 0 && bih->biClrUsed <= 65536) {
+                    offset += static_cast<uint64_t>(bih->biClrUsed) * 4ULL;
+                }
+                uint64_t srcStride = ((static_cast<uint64_t>(w) * static_cast<uint64_t>(bpp) + 31ULL) / 32ULL) * 4ULL;
+                uint64_t needBytes = offset + srcStride * static_cast<uint64_t>(absH);
+                if (needBytes <= totalSz) {
+                    auto maskShift = [](uint32_t m) -> int {
+                        if (m == 0) return 0;
+                        int s = 0;
+                        while ((m & 1u) == 0u) { m >>= 1; ++s; }
+                        return s;
+                    };
+                    auto maskScale = [](uint32_t m, int shift) -> uint32_t {
+                        return (m >> shift);
+                    };
+                    bool standardBgra = (rMask == 0x00FF0000u && gMask == 0x0000FF00u && bMask == 0x000000FFu);
+                    int rSh = maskShift(rMask), gSh = maskShift(gMask), bSh = maskShift(bMask), aSh = maskShift(aMask);
+                    uint32_t rMax = std::max(1u, maskScale(rMask, rSh));
+                    uint32_t gMax = std::max(1u, maskScale(gMask, gSh));
+                    uint32_t bMax = std::max(1u, maskScale(bMask, bSh));
+                    uint32_t aMax = maskScale(aMask, aSh);
+
+                    const uint8_t* pixels = base + offset;
                     outPremul.Allocate(w, absH, false);
-                    bool anyAlpha = false;
-                    for (int y = 0; y < absH; ++y) {
-                        int sy = topDown ? y : (absH - 1 - y);
-                        const uint8_t* src = pixels + static_cast<size_t>(sy) * srcStride;
-                        uint8_t* dst = outPremul.Row(y);
-                        for (int x = 0; x < w; ++x) {
-                            if (bpp == 32) {
-                                dst[x * 4 + 0] = src[x * 4 + 0];
-                                dst[x * 4 + 1] = src[x * 4 + 1];
-                                dst[x * 4 + 2] = src[x * 4 + 2];
-                                dst[x * 4 + 3] = src[x * 4 + 3];
-                                if (src[x * 4 + 3] != 0) anyAlpha = true;
-                            } else {
-                                dst[x * 4 + 0] = src[x * 3 + 0];
-                                dst[x * 4 + 1] = src[x * 3 + 1];
-                                dst[x * 4 + 2] = src[x * 3 + 2];
-                                dst[x * 4 + 3] = 255;
+                    if (outPremul.Valid()) {
+                        bool anyAlpha = false;
+                        for (int y = 0; y < absH; ++y) {
+                            int sy = topDown ? y : (absH - 1 - y);
+                            const uint8_t* src = pixels + static_cast<size_t>(sy) * static_cast<size_t>(srcStride);
+                            uint8_t* dst = outPremul.Row(y);
+                            for (int x = 0; x < w; ++x) {
+                                if (bpp == 32) {
+                                    if (standardBgra) {
+                                        dst[x * 4 + 0] = src[x * 4 + 0];
+                                        dst[x * 4 + 1] = src[x * 4 + 1];
+                                        dst[x * 4 + 2] = src[x * 4 + 2];
+                                        dst[x * 4 + 3] = (aMask != 0) ? src[x * 4 + 3] : 255;
+                                    } else {
+                                        uint32_t px = 0;
+                                        std::memcpy(&px, src + x * 4, 4);
+                                        dst[x * 4 + 0] = static_cast<uint8_t>((((px & bMask) >> bSh) * 255u) / bMax);
+                                        dst[x * 4 + 1] = static_cast<uint8_t>((((px & gMask) >> gSh) * 255u) / gMax);
+                                        dst[x * 4 + 2] = static_cast<uint8_t>((((px & rMask) >> rSh) * 255u) / rMax);
+                                        dst[x * 4 + 3] = (aMax > 0) ? static_cast<uint8_t>((((px & aMask) >> aSh) * 255u) / aMax) : 255;
+                                    }
+                                    if (dst[x * 4 + 3] != 0) anyAlpha = true;
+                                } else {
+                                    dst[x * 4 + 0] = src[x * 3 + 0];
+                                    dst[x * 4 + 1] = src[x * 3 + 1];
+                                    dst[x * 4 + 2] = src[x * 3 + 2];
+                                    dst[x * 4 + 3] = 255;
+                                }
                             }
                         }
+                        if (bpp == 32 && !anyAlpha) outPremul.EnsureOpaqueAlpha();
+                        else outPremul.ConvertToPremultiplied();
+                        decoded = true;
                     }
-                    if (bpp == 32 && !anyAlpha) outPremul.EnsureOpaqueAlpha();
-                    else outPremul.ConvertToPremultiplied();
-                    ok = true;
                 }
             }
-            GlobalUnlock(h);
         }
+        GlobalUnlock(h);
+        return decoded;
+    };
+
+    if (!ok && IsClipboardFormatAvailable(CF_DIBV5)) {
+        ok = decodeDibHandle(GetClipboardData(CF_DIBV5));
+    }
+    if (!ok && IsClipboardFormatAvailable(CF_DIB)) {
+        ok = decodeDibHandle(GetClipboardData(CF_DIB));
     }
 
     CloseClipboard();

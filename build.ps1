@@ -12,8 +12,15 @@ $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $BuildDir = Join-Path $Root "build"
 $ObjDir = Join-Path $BuildDir "obj\$Config"
-$BinDir = if ([string]::IsNullOrWhiteSpace($OutBinDir)) { Join-Path $BuildDir "bin" } else { [System.IO.Path]::GetFullPath($OutBinDir) }
+$BinDir = if (-not [string]::IsNullOrWhiteSpace($OutBinDir)) {
+    [System.IO.Path]::GetFullPath($OutBinDir)
+} elseif ($Config -eq "Debug") {
+    Join-Path $BuildDir "bin\Debug"
+} else {
+    Join-Path $BuildDir "bin"
+}
 $ResDir = Join-Path $BuildDir "res"
+$Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 
 if ($Target -eq "Clean") {
     if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
@@ -54,21 +61,26 @@ function Invoke-VcCmd([string]$CmdLine) {
     if (-not [string]::IsNullOrWhiteSpace($VcVars)) {
         $vcInit = "call `"$VcVars`" >nul`r`nif defined WINSDK_ROOT if exist `"%WINSDK_ROOT%\sdk\include\cppwinrt`" set `"INCLUDE=%INCLUDE%;%WINSDK_ROOT%\sdk\include\cppwinrt`"`r`nif defined WINSDK_ROOT set `"CL=%CL% /d1trimfile:`"%WINSDK_ROOT%`"`"`r`nif defined MSVC_ROOT set `"CL=%CL% /d1trimfile:`"%MSVC_ROOT%`"`"`r`n"
     }
-    $batContent = "@echo off`r`n$vcInit$CmdLine 2>&1`r`nexit /b %ERRORLEVEL%`r`n"
-    [System.IO.File]::WriteAllText($tmpBat, $batContent, [System.Text.Encoding]::ASCII)
-    & cmd.exe /c "`"$tmpBat`"" | Out-Host
+    $batContent = "@echo off`r`nchcp 65001 >nul`r`n$vcInit$CmdLine 2>&1`r`nexit /b %ERRORLEVEL%`r`n"
+    [System.IO.File]::WriteAllText($tmpBat, $batContent, $Utf8NoBom)
+    & cmd.exe /d /c "`"$tmpBat`"" | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "Command failed with exit code $LASTEXITCODE : $CmdLine"
     }
 }
 
-# Step 1: Generate .res & .res.obj (icons + Win11 Per-Monitor V2 Manifest, no rc.exe required)
+# Step 1: Generate .res & .res.obj (icons + VS_VERSION_INFO + Win11 Per-Monitor V2 Manifest, no rc.exe required)
 $snipResObj = Join-Path $ResDir "LiteSnip.res.obj"
 $photosResObj = Join-Path $ResDir "LitePhotos.res.obj"
 $genResScript = Join-Path $Root "tools\gen_res.ps1"
+$versionHeader = Join-Path $Root "src\core\Version.h"
+$resInputTime = (Get-Item $genResScript).LastWriteTime
+if ((Test-Path $versionHeader) -and ((Get-Item $versionHeader).LastWriteTime -gt $resInputTime)) {
+    $resInputTime = (Get-Item $versionHeader).LastWriteTime
+}
 if ($Rebuild -or -not (Test-Path $snipResObj) -or -not (Test-Path $photosResObj) -or
-    ((Get-Item $genResScript).LastWriteTime -gt (Get-Item $snipResObj).LastWriteTime)) {
-    Write-Output "[RES] Generating native Win32 resources (Icons + DPI Manifest)..."
+    ($resInputTime -gt (Get-Item $snipResObj).LastWriteTime)) {
+    Write-Output "[RES] Generating native Win32 resources (Icons + VersionInfo + DPI Manifest)..."
     & $genResScript -OutDir $ResDir
     Invoke-VcCmd "cvtres.exe /MACHINE:X64 /NOLOGO /OUT:`"$snipResObj`" `"$ResDir\LiteSnip.res`""
     Invoke-VcCmd "cvtres.exe /MACHINE:X64 /NOLOGO /OUT:`"$photosResObj`" `"$ResDir\LitePhotos.res`""
@@ -82,15 +94,15 @@ $CommonCFlags = @(
 )
 
 if ($Config -eq "Release") {
-    $CommonCFlags += @("/O2", "/Oi", "/Gy", "/Gw", "/MT", "/DNDEBUG", "/Brepro", "/d1trimfile:`"$Root`"")
-    $LinkOptFlags = @("/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO", "/BREPRO")
+    $CommonCFlags += @("/O2", "/Oi", "/Gy", "/Gw", "/guard:cf", "/MT", "/DNDEBUG", "/Brepro", "/d1trimfile:`"$Root`"")
+    $LinkOptFlags = @("/OPT:REF", "/OPT:ICF", "/INCREMENTAL:NO", "/GUARD:CF", "/CETCOMPAT", "/BREPRO")
 } else {
     $CommonCFlags += @("/Od", "/Zi", "/MTd", "/D_DEBUG")
     $LinkOptFlags = @("/DEBUG")
 }
 
 function Compile-Sources([string[]]$Files, [string]$OutSubDir, [string[]]$HeaderDirs, [string[]]$ExtraFlags = @()) {
-    $newestHeader = [DateTime]::MinValue
+    $newestHeader = (Get-Item $PSCommandPath).LastWriteTime
     foreach ($hd in $HeaderDirs) {
         $hs = Get-ChildItem $hd -Filter "*.h" -ErrorAction SilentlyContinue
         if ($hs) {
@@ -123,6 +135,18 @@ function Compile-Sources([string[]]$Files, [string]$OutSubDir, [string[]]$Header
         Invoke-VcCmd "cl.exe /c $flagsStr /Fo`"$foDir`" $srcStr"
     }
     return $allObjs
+}
+
+function Test-NeedLink([string]$OutExe, [string[]]$Inputs) {
+    if ($Rebuild -or (-not (Test-Path $OutExe))) { return $true }
+    $exeTime = (Get-Item $OutExe).LastWriteTime
+    if ((Get-Item $PSCommandPath).LastWriteTime -gt $exeTime) { return $true }
+    foreach ($inp in $Inputs) {
+        if (-not (Test-Path $inp) -or ((Get-Item $inp).LastWriteTime -gt $exeTime)) {
+            return $true
+        }
+    }
+    return $false
 }
 
 $CoreLib = Join-Path $ObjDir "LiteCore.lib"
@@ -158,19 +182,22 @@ if ($Target -in @("All", "Snip")) {
     if ($snipSrc.Count -gt 0) {
         $snipObjs = Compile-Sources $snipSrc "$ObjDir\snip" @((Join-Path $Root "src\core"), (Join-Path $Root "src\snip"))
         $outExe = Join-Path $BinDir "LiteSnip.exe"
-        Write-Host "[LINK] Linking LiteSnip.exe (with /DELAYLOAD for <2MB tray idle)..."
-        $delayFlags = @(
-            "/DELAYLOAD:d3d11.dll", "/DELAYLOAD:d2d1.dll", "/DELAYLOAD:dxgi.dll",
-            "/DELAYLOAD:dwrite.dll", "/DELAYLOAD:dwmapi.dll",
-            "/DELAYLOAD:mfplat.dll", "/DELAYLOAD:mfreadwrite.dll",
-            "/DELAYLOAD:comdlg32.dll", "/DELAYLOAD:ole32.dll", "/DELAYLOAD:oleaut32.dll",
-            "/DELAYLOAD:winhttp.dll",
-            "/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll"
-        )
-        $snipLibs = $CommonLibs + @("mfplat.lib", "mfreadwrite.lib", "mfuuid.lib", "winmm.lib")
-        $objArgs = (($snipObjs + @($CoreLib, $snipResObj)) | ForEach-Object { "`"$_`"" }) -join " "
-        $linkFlagsStr = (@("/nologo", "/SUBSYSTEM:WINDOWS", "/MANIFEST:NO", "/OUT:`"$outExe`"") + $LinkOptFlags + $delayFlags + $snipLibs) -join " "
-        Invoke-VcCmd "link.exe $linkFlagsStr $objArgs"
+        $linkInputs = $snipObjs + @($CoreLib, $snipResObj)
+        if (Test-NeedLink $outExe $linkInputs) {
+            Write-Host "[LINK] Linking LiteSnip.exe (with /DELAYLOAD + CFG/CET for <2MB tray idle)..."
+            $delayFlags = @(
+                "/DELAYLOAD:d3d11.dll", "/DELAYLOAD:d2d1.dll", "/DELAYLOAD:dxgi.dll",
+                "/DELAYLOAD:dwrite.dll", "/DELAYLOAD:dwmapi.dll",
+                "/DELAYLOAD:mfplat.dll", "/DELAYLOAD:mfreadwrite.dll",
+                "/DELAYLOAD:comdlg32.dll", "/DELAYLOAD:ole32.dll", "/DELAYLOAD:oleaut32.dll",
+                "/DELAYLOAD:winhttp.dll",
+                "/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll"
+            )
+            $snipLibs = $CommonLibs + @("mfplat.lib", "mfreadwrite.lib", "mfuuid.lib", "winmm.lib")
+            $objArgs = ($linkInputs | ForEach-Object { "`"$_`"" }) -join " "
+            $linkFlagsStr = (@("/nologo", "/SUBSYSTEM:WINDOWS", "/MANIFEST:NO", "/OUT:`"$outExe`"") + $LinkOptFlags + $delayFlags + $snipLibs) -join " "
+            Invoke-VcCmd "link.exe $linkFlagsStr $objArgs"
+        }
         Write-Host "[OK] Built $outExe ($([math]::Round((Get-Item $outExe).Length / 1KB, 1)) KB)"
     }
 }
@@ -180,14 +207,17 @@ if ($Target -in @("All", "Photos")) {
     if ($photosSrc.Count -gt 0) {
         $photosObjs = Compile-Sources $photosSrc "$ObjDir\photos" @((Join-Path $Root "src\core"), (Join-Path $Root "src\photos"))
         $outExe = Join-Path $BinDir "LitePhotos.exe"
-        Write-Host "[LINK] Linking LitePhotos.exe..."
-        $delayFlags = @(
-            "/DELAYLOAD:winhttp.dll",
-            "/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll"
-        )
-        $objArgs = (($photosObjs + @($CoreLib, $photosResObj)) | ForEach-Object { "`"$_`"" }) -join " "
-        $linkFlagsStr = (@("/nologo", "/SUBSYSTEM:WINDOWS", "/MANIFEST:NO", "/OUT:`"$outExe`"") + $LinkOptFlags + $delayFlags + $CommonLibs) -join " "
-        Invoke-VcCmd "link.exe $linkFlagsStr $objArgs"
+        $linkInputs = $photosObjs + @($CoreLib, $photosResObj)
+        if (Test-NeedLink $outExe $linkInputs) {
+            Write-Host "[LINK] Linking LitePhotos.exe..."
+            $delayFlags = @(
+                "/DELAYLOAD:winhttp.dll",
+                "/DELAYLOAD:api-ms-win-core-winrt-l1-1-0.dll"
+            )
+            $objArgs = ($linkInputs | ForEach-Object { "`"$_`"" }) -join " "
+            $linkFlagsStr = (@("/nologo", "/SUBSYSTEM:WINDOWS", "/MANIFEST:NO", "/OUT:`"$outExe`"") + $LinkOptFlags + $delayFlags + $CommonLibs) -join " "
+            Invoke-VcCmd "link.exe $linkFlagsStr $objArgs"
+        }
         Write-Host "[OK] Built $outExe ($([math]::Round((Get-Item $outExe).Length / 1KB, 1)) KB)"
     }
 }

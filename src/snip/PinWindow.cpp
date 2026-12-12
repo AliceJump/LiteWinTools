@@ -14,6 +14,7 @@ namespace {
 std::vector<HWND> g_pinWindows;
 constexpr wchar_t kPinClassName[] = L"LiteSnip_PinWindow";
 constexpr UINT_PTR kToastTimerId = 1;
+constexpr UINT WM_APP_PIN_OCR_DONE = WM_APP + 32;
 
 enum PinMenuCmd {
     CMD_COPY = 1001,
@@ -92,6 +93,7 @@ bool PinWindow::Init(HINSTANCE hInst, PixelBuffer image, POINT screenPos) {
         return false;
     }
     bitmap_ = d2d_.CreateBitmapFromPixels(pixels_);
+    bitmapGen_ = d2d_.DeviceGeneration();
     g_pinWindows.push_back(hwnd_);
 
     ShowWindow(hwnd_, SW_SHOW);
@@ -100,18 +102,28 @@ bool PinWindow::Init(HINSTANCE hInst, PixelBuffer image, POINT screenPos) {
     return true;
 }
 
+void PinWindow::EnsureDeviceResources() {
+    if (d2d_.IsValid() && bitmapGen_ != d2d_.DeviceGeneration()) {
+        bitmap_ = d2d_.CreateBitmapFromPixels(pixels_);
+        bitmapGen_ = d2d_.DeviceGeneration();
+    }
+}
+
 void PinWindow::UpdateWindowSize() {
     if (!hwnd_ || !pixels_.Valid()) return;
     RECT rc{};
     GetWindowRect(hwnd_, &rc);
-    int nw = collapsed_ ? 140 : std::max(36, static_cast<int>(std::lround(pixels_.width * scale_)));
-    int nh = collapsed_ ? 44 : std::max(36, static_cast<int>(std::lround(pixels_.height * scale_)));
+    float dpi = GetWindowDpiScale(hwnd_);
+    int nw = collapsed_ ? DipToPx(140.0f, dpi) : std::max(36, static_cast<int>(std::lround(pixels_.width * scale_)));
+    int nh = collapsed_ ? DipToPx(44.0f, dpi) : std::max(36, static_cast<int>(std::lround(pixels_.height * scale_)));
     SetWindowPos(hwnd_, HWND_TOPMOST, rc.left, rc.top, nw, nh, SWP_NOACTIVATE);
     d2d_.Resize(static_cast<uint32_t>(nw), static_cast<uint32_t>(nh));
+    EnsureDeviceResources();
     Render();
 }
 
 void PinWindow::Render() {
+    EnsureDeviceResources();
     if (!d2d_.BeginDraw()) return;
     auto* dc = d2d_.DC();
     auto pal = GetThemePalette(IsSystemDarkMode());
@@ -140,39 +152,62 @@ void PinWindow::Render() {
     if (toast_.Active()) {
         ui::DrawToast(d2d_, toast_, { 0, 0, w, h }, pal, dpi);
     }
-    d2d_.EndDraw(true);
+    if (!d2d_.EndDraw(true)) {
+        bitmap_.Reset();
+        EnsureDeviceResources();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void PinWindow::CancelOcrWorker() {
+    ocrCancel_.store(true);
+    if (ocrThread_.joinable()) ocrThread_.join();
+    ocrCancel_.store(false);
 }
 
 void PinWindow::RunOcrAndCopy() {
+    if (!pixels_.Valid()) return;
+    CancelOcrWorker();
+
+    OcrOptions opts = OcrOptions::FromConfig(SettingsStore::LoadOcr());
     auto s = SettingsStore::LoadSnip();
-    OcrResult res = OcrEngine::RecognizeIsolated(pixels_, s.ocrLang);
-    if (res.success && !res.fullText.empty()) {
-        ClipboardUtil::CopyText(res.fullText, hwnd_);
-        toast_.Show(L"已识别并复制 " + std::to_wstring(res.fullText.size()) + L" 字");
-    } else {
-        toast_.Show(res.fullText.empty() ? L"未识别到文字" : res.errorMessage, 2200, true);
-    }
-    SetTimer(hwnd_, kToastTimerId, 2300, nullptr);
-    Render();
+    if (!s.ocrLang.empty() && opts.preferredLang.empty()) opts.preferredLang = s.ocrLang;
+
+    toast_.Show(L"正在隔离进程执行 [" + OcrEngine::TierShortName(opts.tier) + L"] 识别...", 15000);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    HWND target = hwnd_;
+    ocrThread_ = std::thread([this, opts, target]() {
+        OcrResult res = OcrEngine::RecognizeIsolated(pixels_, opts, &ocrCancel_);
+        if (ocrCancel_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            pendingOcr_ = std::move(res);
+        }
+        PostMessageW(target, WM_APP_PIN_OCR_DONE, 0, 0);
+    });
 }
 
 void PinWindow::SaveImageDialog() {
-    wchar_t fileBuf[MAX_PATH]{};
+    std::wstring fileBuf(4096, L'\0');
     auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
-    wcsncpy_s(fileBuf, defName.c_str(), _TRUNCATE);
+    wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
 
     auto initDir = SettingsStore::LoadSnip().saveDir;
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
     ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
     ofn.lpstrInitialDir = initDir.c_str();
-    ofn.lpstrDefExt = L"png";
+    ofn.lpstrDefExt = nullptr;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn)) {
-        if (ImageCodec::SaveImageFile(pixels_, fileBuf)) {
+        static const wchar_t* kExts[] = { L"png", L"jpg", L"bmp", L"tiff" };
+        size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= 4) ? (ofn.nFilterIndex - 1) : 0;
+        std::wstring dst = EnsureFileExtension(fileBuf.c_str(), kExts[fi]);
+        if (ImageCodec::SaveImageFile(pixels_, dst)) {
             toast_.Show(L"已保存贴图");
         } else {
             toast_.Show(L"保存失败", 2200, true);
@@ -361,14 +396,49 @@ LRESULT PinWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         break;
     }
 
+    case WM_APP_PIN_OCR_DONE: {
+        OcrResult res;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            res = std::move(pendingOcr_);
+        }
+        if (res.success && !res.fullText.empty()) {
+            ClipboardUtil::CopyText(res.fullText, hwnd_);
+            std::wstring tip = res.engineName + L" 已识别并复制 " + std::to_wstring(res.fullText.size()) + L" 字";
+            if (!res.fallbackNote.empty()) tip += L" (" + res.fallbackNote + L")";
+            toast_.Show(std::move(tip), 2600);
+        } else {
+            std::wstring err = !res.errorMessage.empty() ? res.errorMessage : L"未识别到文字";
+            toast_.Show(std::move(err), 2600, true);
+        }
+        SetTimer(hwnd_, kToastTimerId, 2700, nullptr);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        dragging_ = false;
+        return 0;
+
+    case WM_SETTINGCHANGE:
+        RefreshThemeCache();
+        ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+
+    case WM_DPICHANGED:
+        UpdateWindowSize();
+        return 0;
+
     case WM_TIMER:
         if (wp == kToastTimerId) {
             KillTimer(hwnd_, kToastTimerId);
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
 
     case WM_DESTROY: {
+        CancelOcrWorker();
         bitmap_.Reset();
         d2d_.Shutdown();
         pixels_.Clear();

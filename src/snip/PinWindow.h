@@ -3,7 +3,11 @@
 #include "core/Common.h"
 #include "core/D2DContext.h"
 #include "core/FluentUI.h"
+#include "core/OcrEngine.h"
+#include <atomic>
 #include <functional>
+#include <mutex>
+#include <thread>
 
 namespace lite {
 
@@ -24,9 +28,11 @@ private:
     ~PinWindow() = default;
 
     bool Init(HINSTANCE hInst, PixelBuffer image, POINT screenPos);
+    void EnsureDeviceResources();
     void Render();
     void ShowContextMenu(POINT ptScreen);
     void UpdateWindowSize();
+    void CancelOcrWorker();
     void RunOcrAndCopy();
     void SaveImageDialog();
 
@@ -35,6 +41,7 @@ private:
 
     HWND hwnd_ = nullptr;
     D2DContext d2d_;
+    uint64_t bitmapGen_ = 0;
     PixelBuffer pixels_;
     ComPtr<ID2D1Bitmap1> bitmap_;
     float scale_ = 1.0f;
@@ -46,6 +53,11 @@ private:
     ToastState toast_;
     std::function<void(PixelBuffer)> onOpenEditor_;
     std::function<void()> onClosed_;
+
+    std::atomic<bool> ocrCancel_{ false };
+    std::mutex ocrMutex_;
+    OcrResult pendingOcr_;
+    std::thread ocrThread_;
 };
 
 } // namespace lite

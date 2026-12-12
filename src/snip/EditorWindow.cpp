@@ -14,6 +14,9 @@ namespace {
 constexpr wchar_t kEditorClass[] = L"LiteSnip_EditorWindow";
 constexpr UINT_PTR kToastTimerId = 100;
 constexpr UINT_PTR kVerifyTimerId = 101;
+constexpr UINT WM_APP_ED_OCR_DONE = WM_APP + 43;
+constexpr UINT WM_APP_ED_COMMIT_TEXT = WM_APP + 44;
+constexpr UINT WM_APP_ED_CANCEL_TEXT = WM_APP + 45;
 int g_editorCount = 0;
 
 enum EdCmd {
@@ -92,6 +95,7 @@ bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, 
         reg = true;
     }
 
+    hInst_ = hInst;
     callbacks_ = std::move(cb);
     sourcePixels_ = std::move(image);
     if (sourcePixels_.Valid() && !sourcePixels_.premultiplied) {
@@ -101,7 +105,7 @@ bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, 
     auto settings = SettingsStore::LoadSnip();
     auto ocrCfg = SettingsStore::LoadOcr();
     beautifyShadow_ = settings.beautifyShadow;
-    ocrLang_ = ocrCfg.lang.empty() ? settings.ocrLang : ocrCfg.lang;
+    ocrLang_ = !ocrCfg.lang.empty() ? ocrCfg.lang : (!settings.ocrLang.empty() ? settings.ocrLang : L"zh-Hans-CN");
     ocrTier_ = ocrCfg.defaultTier;
 
     paletteColors_ = {
@@ -153,7 +157,23 @@ void EditorWindow::RebuildSourceBitmap() {
     sourceBitmap_.Reset();
     if (sourcePixels_.Valid() && d2d_.IsValid()) {
         sourceBitmap_ = d2d_.CreateBitmapFromPixels(sourcePixels_);
+        bitmapGen_ = d2d_.DeviceGeneration();
     }
+}
+
+void EditorWindow::EnsureDeviceResources() {
+    if (d2d_.IsValid() && bitmapGen_ != d2d_.DeviceGeneration()) {
+        RebuildSourceBitmap();
+    }
+}
+
+void EditorWindow::PushImageUndoState() {
+    if (!sourcePixels_.Valid()) return;
+    imgUndoStack_.push_back({ sourcePixels_, annotations_.Items() });
+    if (imgUndoStack_.size() > 8) {
+        imgUndoStack_.erase(imgUndoStack_.begin());
+    }
+    imgRedoStack_.clear();
 }
 
 void EditorWindow::FitCanvas() {
@@ -214,8 +234,8 @@ void EditorWindow::LayoutUI() {
     addBtn(ED_TOOL_STEP, IconId::StepNumber, L"", L"步骤序号 ①②③ (N)", 0, activeTool_ == AnnotationTool::Step);
     addSep();
 
-    addBtn(ED_UNDO, IconId::Undo, L"", L"撤销 (Ctrl+Z)", 0, false, annotations_.CanUndo());
-    addBtn(ED_REDO, IconId::Redo, L"", L"重做 (Ctrl+Y)", 0, false, annotations_.CanRedo());
+    addBtn(ED_UNDO, IconId::Undo, L"", L"撤销 (Ctrl+Z)", 0, false, CanUndoAny());
+    addBtn(ED_REDO, IconId::Redo, L"", L"重做 (Ctrl+Y)", 0, false, CanRedoAny());
 
     // Right-aligned output buttons on Row 1 (plenty of breathing room, zero overlap!)
     float rx = w - padX;
@@ -305,6 +325,7 @@ PointF EditorWindow::ImageToScreen(PointF pt) const {
 }
 
 void EditorWindow::Render() {
+    EnsureDeviceResources();
     if (!d2d_.BeginDraw()) return;
     auto* dc = d2d_.DC();
     auto pal = GetThemePalette(IsSystemDarkMode());
@@ -353,27 +374,17 @@ void EditorWindow::Render() {
             AnnotationStore::RenderItem(d2d_, draftItem_, sourcePixels_, sourceBitmap_.Get(), false);
         }
 
-        // Inline text input preview
-        if (textInputActive_) {
-            AnnotationItem tmp{};
-            tmp.type = AnnotationTool::Text;
-            tmp.p0 = textImgPos_;
-            tmp.color = activeColor_;
-            tmp.fontSize = std::max(18.0f, strokeWidth_ * 6.0f);
-            tmp.text = textBuffer_ + L"|";
-            AnnotationStore::RenderItem(d2d_, tmp, sourcePixels_, sourceBitmap_.Get(), true);
-        }
-
         // Interactive OCR word overlays
         if (ocrActive_ && ocrResult_.success) {
             int wordCounter = 0;
             for (const auto& ln : ocrResult_.lines) {
                 for (const auto& wd : ln.words) {
                     bool hov = (wordCounter == hoveredOcrWord_);
-                    ColorF fill = ocrRedactMode_
+                    bool canRedact = ocrRedactMode_ && ocrResult_.hasAccurateBounds;
+                    ColorF fill = canRedact
                         ? (hov ? ColorF::FromHex(0xFF453A, 0.55f) : ColorF::FromHex(0xFF453A, 0.22f))
                         : (hov ? ColorF::FromHex(0x4CC2FF, 0.45f) : ColorF::FromHex(0x4CC2FF, 0.18f));
-                    ColorF stroke = ocrRedactMode_ ? ColorF::FromHex(0xFF453A, 0.9f) : ColorF::FromHex(0x4CC2FF, 0.85f);
+                    ColorF stroke = canRedact ? ColorF::FromHex(0xFF453A, 0.9f) : ColorF::FromHex(0x4CC2FF, 0.85f);
                     dc->FillRectangle(ToD2D(wd.bounds), d2d_.SolidBrush(fill));
                     dc->DrawRectangle(ToD2D(wd.bounds), d2d_.SolidBrush(stroke), 1.0f / std::max(0.25f, zoom_));
                     ++wordCounter;
@@ -442,7 +453,11 @@ void EditorWindow::Render() {
         ui::DrawToast(d2d_, toast_, { 0, topBarH, w, h - statusH }, pal, dpi);
     }
 
-    d2d_.EndDraw(true);
+    if (!d2d_.EndDraw(true)) {
+        sourceBitmap_.Reset();
+        EnsureDeviceResources();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 bool EditorWindow::BakeFinalImage(PixelBuffer& out) {
@@ -468,7 +483,9 @@ void EditorWindow::QuickSave() {
     if (!BakeFinalImage(finalImg)) return;
     auto s = SettingsStore::LoadSnip();
     CreateDirectoryW(s.saveDir.c_str(), nullptr);
-    std::wstring path = s.saveDir + L"\\LiteSnip_" + FormatCurrentTimestampForFilename() + L"." + s.defaultFormat;
+    std::wstring fmtExt = s.defaultFormat;
+    if (_wcsicmp(fmtExt.c_str(), L"webp") == 0 && !ImageCodec::IsWebpEncodeSupported()) fmtExt = L"png";
+    std::wstring path = MakeUniqueFilePath(s.saveDir, L"LiteSnip", fmtExt);
     if (ImageCodec::SaveImageFile(finalImg, path, ImageSaveFormat::Auto, s.jpegQuality)) {
         toast_.Show(L"已快速保存: " + path.substr(path.find_last_of(L"\\/") + 1));
     } else {
@@ -481,22 +498,30 @@ void EditorWindow::QuickSave() {
 void EditorWindow::SaveAsDialog() {
     PixelBuffer finalImg;
     if (!BakeFinalImage(finalImg)) return;
-    wchar_t fileBuf[MAX_PATH]{};
+    std::wstring fileBuf(4096, L'\0');
     auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
-    wcsncpy_s(fileBuf, defName.c_str(), _TRUNCATE);
+    wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
 
     auto s = SettingsStore::LoadSnip();
+    bool hasWebp = ImageCodec::IsWebpEncodeSupported();
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = hasWebp
+        ? L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0"
+        : L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
     ofn.lpstrInitialDir = s.saveDir.c_str();
-    ofn.lpstrDefExt = L"png";
+    ofn.lpstrDefExt = nullptr;
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn)) {
-        if (ImageCodec::SaveImageFile(finalImg, fileBuf, ImageSaveFormat::Auto, s.jpegQuality)) {
+        static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp", L"tiff" };
+        static const wchar_t* kExtsNoWebp[] = { L"png", L"jpg", L"bmp", L"tiff" };
+        size_t maxF = hasWebp ? 5 : 4;
+        size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= maxF) ? (ofn.nFilterIndex - 1) : 0;
+        std::wstring dst = EnsureFileExtension(fileBuf.c_str(), hasWebp ? kExtsWebp[fi] : kExtsNoWebp[fi]);
+        if (ImageCodec::SaveImageFile(finalImg, dst, ImageSaveFormat::Auto, s.jpegQuality)) {
             toast_.Show(L"保存成功");
         } else {
             toast_.Show(L"保存失败", 2200, true);
@@ -507,19 +532,22 @@ void EditorWindow::SaveAsDialog() {
 }
 
 void EditorWindow::OpenFileDialog() {
-    wchar_t fileBuf[MAX_PATH]{};
+    std::wstring fileBuf(4096, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.heic;*.ico\0所有文件\0*.*\0";
-    ofn.lpstrFile = fileBuf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"图片文件\0*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.gif;*.tif;*.tiff;*.heic;*.ico;*.tga;*.ppm;*.pgm;*.pbm\0所有文件\0*.*\0";
+    ofn.lpstrFile = fileBuf.data();
+    ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
         DecodedImage img;
-        if (ImageCodec::LoadImageFile(fileBuf, img, 0, false) && !img.frames.empty()) {
+        if (ImageCodec::LoadImageFile(fileBuf.c_str(), img, 0, false) && !img.frames.empty()) {
+            CancelOcrWorker();
             sourcePixels_ = std::move(img.frames[0].pixels);
             annotations_.Clear();
+            imgUndoStack_.clear();
+            imgRedoStack_.clear();
             ocrActive_ = false;
             cropMode_ = false;
             RebuildSourceBitmap();
@@ -531,33 +559,39 @@ void EditorWindow::OpenFileDialog() {
     }
 }
 
+void EditorWindow::CancelOcrWorker() {
+    ocrCancel_.store(true);
+    if (ocrThread_.joinable()) ocrThread_.join();
+    ocrCancel_.store(false);
+}
+
 void EditorWindow::RunOcr() {
     if (!sourcePixels_.Valid()) return;
-    toast_.Show(L"正在隔离进程执行 [" + OcrEngine::TierShortName(ocrTier_) + L"] 识别...", 5000);
-    Render();
+    CancelOcrWorker();
+    toast_.Show(L"正在隔离进程执行 [" + OcrEngine::TierShortName(ocrTier_) + L"] 识别...", 15000);
+    InvalidateRect(hwnd_, nullptr, FALSE);
 
     PixelBuffer baked;
     RectF full{ 0, 0, static_cast<float>(sourcePixels_.width), static_cast<float>(sourcePixels_.height) };
     AnnotationStore::BakeComposite(d2d_, sourcePixels_, full, annotations_.Items(), {}, false, baked);
+    PixelBuffer inputCopy = baked.Valid() ? std::move(baked) : sourcePixels_;
+
     OcrOptions opts = OcrOptions::FromConfig(SettingsStore::LoadOcr());
     opts.tier = ocrTier_;
     opts.preferredLang = ocrLang_;
-    ocrResult_ = OcrEngine::RecognizeIsolated(baked.Valid() ? baked : sourcePixels_, opts);
-    if (ocrResult_.success) {
-        ocrActive_ = true;
-        if (ocrResult_.fullText.empty()) {
-            toast_.Show(ocrResult_.engineName + L": 未检测到文字，可点上方 D视觉 / B离线 / A快识 切换", 2600);
-        } else {
-            toast_.Show(ocrResult_.engineName + L" 完成 (" + std::to_wstring(ocrResult_.elapsedMs) +
-                        L" ms)，点词可复制或点上方切换 D/B/A 引擎", 3000);
+    uint64_t seq = ++ocrJobSeq_;
+    HWND target = hwnd_;
+
+    ocrThread_ = std::thread([this, img = std::move(inputCopy), opts, seq, target]() {
+        OcrResult res = OcrEngine::RecognizeIsolated(img, opts, &ocrCancel_);
+        if (ocrCancel_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            pendingOcrResult_ = std::move(res);
+            pendingOcrSeq_ = seq;
         }
-    } else {
-        ocrActive_ = true; // keep A/B/D switcher visible so user can switch tier
-        toast_.Show(ocrResult_.engineName + L" 失败: " + ocrResult_.errorMessage, 3200, true);
-    }
-    LayoutUI();
-    SetTimer(hwnd_, kToastTimerId, 3200, nullptr);
-    Render();
+        PostMessageW(target, WM_APP_ED_OCR_DONE, 0, 0);
+    });
 }
 
 void EditorWindow::ApplyCrop() {
@@ -571,6 +605,7 @@ void EditorWindow::ApplyCrop() {
     }
     PixelBuffer baked;
     if (AnnotationStore::BakeComposite(d2d_, sourcePixels_, cr, annotations_.Items(), {}, false, baked)) {
+        PushImageUndoState();
         baked.ConvertToPremultiplied();
         sourcePixels_ = std::move(baked);
         annotations_.Clear();
@@ -588,6 +623,7 @@ void EditorWindow::RotateImage(bool clockwise) {
     PixelBuffer baked;
     RectF full{ 0, 0, static_cast<float>(sourcePixels_.width), static_cast<float>(sourcePixels_.height) };
     if (!AnnotationStore::BakeComposite(d2d_, sourcePixels_, full, annotations_.Items(), {}, false, baked)) return;
+    PushImageUndoState();
     baked.ConvertToPremultiplied();
 
     PixelBuffer rot;
@@ -613,6 +649,7 @@ void EditorWindow::FlipImage(bool horizontal) {
     PixelBuffer baked;
     RectF full{ 0, 0, static_cast<float>(sourcePixels_.width), static_cast<float>(sourcePixels_.height) };
     if (!AnnotationStore::BakeComposite(d2d_, sourcePixels_, full, annotations_.Items(), {}, false, baked)) return;
+    PushImageUndoState();
     baked.ConvertToPremultiplied();
 
     PixelBuffer out;
@@ -632,19 +669,89 @@ void EditorWindow::FlipImage(bool horizontal) {
     Render();
 }
 
+LRESULT CALLBACK EditorWindow::TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<EditorWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (wp == VK_RETURN && !shift && self && self->hwnd_) {
+            PostMessageW(self->hwnd_, WM_APP_ED_COMMIT_TEXT, 0, 0);
+            return 0;
+        }
+        if (wp == VK_ESCAPE && self && self->hwnd_) {
+            PostMessageW(self->hwnd_, WM_APP_ED_CANCEL_TEXT, 0, 0);
+            return 0;
+        }
+    }
+    return CallWindowProcW(self ? self->origTextEditProc_ : DefWindowProcW, hwnd, msg, wp, lp);
+}
+
+void EditorWindow::BeginTextInput(PointF imgPt) {
+    CommitTextInput();
+    textImgPos_ = imgPt;
+    float fontSizeImg = std::max(18.0f, strokeWidth_ * 6.0f);
+    float fontSizeScreen = Clamp(fontSizeImg * zoom_, 12.0f, 64.0f);
+    textEditFont_ = CreateFontW(-static_cast<int>(std::lround(fontSizeScreen)), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    float lum = 0.299f * activeColor_.r + 0.587f * activeColor_.g + 0.114f * activeColor_.b;
+    textEditBg_ = CreateSolidBrush(lum > 0.45f ? RGB(24, 26, 32) : RGB(250, 250, 252));
+
+    PointF scr = ImageToScreen(imgPt);
+    int ew = static_cast<int>(std::lround(std::max(220.0f, fontSizeScreen * 10.0f)));
+    int eh = static_cast<int>(std::lround(fontSizeScreen * 1.75f));
+    textEditHwnd_ = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        static_cast<int>(std::lround(scr.x)) - 4,
+        static_cast<int>(std::lround(scr.y)) - 3,
+        ew, eh, hwnd_, nullptr, hInst_, nullptr);
+    if (textEditHwnd_) {
+        SendMessageW(textEditHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(textEditFont_), TRUE);
+        SetWindowLongPtrW(textEditHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        origTextEditProc_ = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(textEditHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TextEditSubclassProc)));
+        SetFocus(textEditHwnd_);
+    }
+}
+
+void EditorWindow::CancelTextInput() {
+    if (textEditHwnd_) {
+        if (origTextEditProc_) {
+            SetWindowLongPtrW(textEditHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origTextEditProc_));
+            origTextEditProc_ = nullptr;
+        }
+        DestroyWindow(textEditHwnd_);
+        textEditHwnd_ = nullptr;
+        if (hwnd_ && IsWindow(hwnd_)) SetFocus(hwnd_);
+    }
+    if (textEditFont_) { DeleteObject(textEditFont_); textEditFont_ = nullptr; }
+    if (textEditBg_) { DeleteObject(textEditBg_); textEditBg_ = nullptr; }
+}
+
 void EditorWindow::CommitTextInput() {
-    if (!textInputActive_) return;
-    if (!textBuffer_.empty()) {
+    if (!textEditHwnd_) return;
+    int len = GetWindowTextLengthW(textEditHwnd_);
+    std::wstring text;
+    if (len > 0) {
+        text.resize(static_cast<size_t>(len) + 1);
+        GetWindowTextW(textEditHwnd_, text.data(), len + 1);
+        text.resize(static_cast<size_t>(len));
+    }
+    CancelTextInput();
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    if (!text.empty()) {
         AnnotationItem it{};
         it.type = AnnotationTool::Text;
         it.p0 = textImgPos_;
         it.color = activeColor_;
         it.fontSize = std::max(18.0f, strokeWidth_ * 6.0f);
-        it.text = textBuffer_;
+        it.text = std::move(text);
+        PointF sz = d2d_.MeasureText(it.text, it.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1600.0f);
+        it.measuredW = sz.x;
+        it.measuredH = sz.y;
         annotations_.Add(std::move(it));
+        LayoutUI();
     }
-    textInputActive_ = false;
-    textBuffer_.clear();
 }
 
 void EditorWindow::HandleToolCommand(int id) {
@@ -666,8 +773,34 @@ void EditorWindow::HandleToolCommand(int id) {
     case ED_TOOL_REDACT: activeTool_ = AnnotationTool::Redact; cropMode_ = false; break;
     case ED_TOOL_TEXT: activeTool_ = AnnotationTool::Text; cropMode_ = false; break;
     case ED_TOOL_STEP: activeTool_ = AnnotationTool::Step; cropMode_ = false; break;
-    case ED_UNDO: annotations_.Undo(); selectedIdx_ = -1; break;
-    case ED_REDO: annotations_.Redo(); selectedIdx_ = -1; break;
+    case ED_UNDO:
+        if (!annotations_.Undo() && !imgUndoStack_.empty()) {
+            imgRedoStack_.push_back({ sourcePixels_, annotations_.Items() });
+            auto prev = std::move(imgUndoStack_.back());
+            imgUndoStack_.pop_back();
+            sourcePixels_ = std::move(prev.pixels);
+            annotations_.Clear();
+            annotations_.Items() = std::move(prev.items);
+            ocrActive_ = false;
+            RebuildSourceBitmap();
+            FitCanvas();
+        }
+        selectedIdx_ = -1;
+        break;
+    case ED_REDO:
+        if (!annotations_.Redo() && !imgRedoStack_.empty()) {
+            imgUndoStack_.push_back({ sourcePixels_, annotations_.Items() });
+            auto next = std::move(imgRedoStack_.back());
+            imgRedoStack_.pop_back();
+            sourcePixels_ = std::move(next.pixels);
+            annotations_.Clear();
+            annotations_.Items() = std::move(next.items);
+            ocrActive_ = false;
+            RebuildSourceBitmap();
+            FitCanvas();
+        }
+        selectedIdx_ = -1;
+        break;
     case ED_CROP:
         cropMode_ = !cropMode_;
         ocrActive_ = false;
@@ -693,7 +826,13 @@ void EditorWindow::HandleToolCommand(int id) {
         }
         break;
     case ED_OCR_REDACT_TOGGLE:
-        ocrRedactMode_ = !ocrRedactMode_;
+        if (!ocrResult_.hasAccurateBounds) {
+            ocrRedactMode_ = false;
+            toast_.Show(L"D·视觉API仅提供估算行框，请切换 [B离线] 或 [A快识] 后再点击词涂黑", 2800, true);
+            SetTimer(hwnd_, kToastTimerId, 2900, nullptr);
+        } else {
+            ocrRedactMode_ = !ocrRedactMode_;
+        }
         break;
     case ED_OCR_TIER_A:
         ocrTier_ = OcrTier::TierA_WinNative;
@@ -780,12 +919,15 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wp);
-        wchar_t path[MAX_PATH]{};
-        if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0) {
+        std::wstring path = QueryDropFirstFile(hDrop);
+        if (!path.empty()) {
             DecodedImage img;
             if (ImageCodec::LoadImageFile(path, img, 0, false) && !img.frames.empty()) {
+                CancelOcrWorker();
                 sourcePixels_ = std::move(img.frames[0].pixels);
                 annotations_.Clear();
+                imgUndoStack_.clear();
+                imgRedoStack_.clear();
                 ocrActive_ = false;
                 cropMode_ = false;
                 RebuildSourceBitmap();
@@ -808,21 +950,26 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             pan_.x += mx - lastMouse_.x;
             pan_.y += my - lastMouse_.y;
             lastMouse_ = { static_cast<LONG>(mx), static_cast<LONG>(my) };
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (draggingCrop_) {
             PointF ip = ScreenToImage({ mx, my });
             cropRect_.right = Clamp(ip.x, 0.0f, static_cast<float>(sourcePixels_.width));
             cropRect_.bottom = Clamp(ip.y, 0.0f, static_cast<float>(sourcePixels_.height));
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (draggingSelected_ && selectedIdx_ >= 0 && selectedIdx_ < static_cast<int>(annotations_.Items().size())) {
             PointF ip = ScreenToImage({ mx, my });
+            if (!dragSnapshotPushed_) {
+                annotations_.PushUndoSnapshot();
+                dragSnapshotPushed_ = true;
+                LayoutUI();
+            }
             annotations_.Items()[selectedIdx_].Translate(ip.x - lastDragImgPt_.x, ip.y - lastDragImgPt_.y);
             lastDragImgPt_ = ip;
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
         if (drawing_) {
@@ -838,7 +985,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 draftItem_.p1 = ip;
             }
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
 
@@ -866,7 +1013,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 dirty = true;
             }
         }
-        if (dirty) Render();
+        if (dirty) InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
 
@@ -921,7 +1068,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             for (const auto& ln : ocrResult_.lines) {
                 for (const auto& wd : ln.words) {
                     if (wd.bounds.Contains(ip.x, ip.y)) {
-                        if (ocrRedactMode_) {
+                        if (ocrRedactMode_ && ocrResult_.hasAccurateBounds) {
                             AnnotationItem red{};
                             red.type = AnnotationTool::Redact;
                             red.p0 = { wd.bounds.left - 2.0f, wd.bounds.top - 2.0f };
@@ -948,6 +1095,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             selectedIdx_ = annotations_.HitTest(ip, 8.0f / std::max(0.25f, zoom_));
             if (selectedIdx_ >= 0) {
                 draggingSelected_ = true;
+                dragSnapshotPushed_ = false;
                 lastDragImgPt_ = ip;
                 SetCapture(hwnd_);
             }
@@ -956,9 +1104,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         if (activeTool_ == AnnotationTool::Text) {
-            textInputActive_ = true;
-            textImgPos_ = ip;
-            textBuffer_.clear();
+            BeginTextInput(ip);
             Render();
             return 0;
         }
@@ -1043,29 +1189,92 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    case WM_CHAR: {
-        if (textInputActive_) {
-            wchar_t ch = static_cast<wchar_t>(wp);
-            if (ch == L'\b') {
-                if (!textBuffer_.empty()) textBuffer_.pop_back();
-            } else if (ch == L'\r') {
-                CommitTextInput();
-                LayoutUI();
-            } else if (ch == 27) {
-                textInputActive_ = false;
-                textBuffer_.clear();
-            } else if (ch >= 32) {
-                textBuffer_.push_back(ch);
+    case WM_APP_ED_OCR_DONE: {
+        bool valid = false;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            if (pendingOcrSeq_ == ocrJobSeq_) {
+                ocrResult_ = std::move(pendingOcrResult_);
+                valid = true;
             }
-            Render();
-            return 0;
         }
-        break;
+        if (valid) {
+            if (!ocrResult_.hasAccurateBounds) ocrRedactMode_ = false;
+            if (ocrResult_.success) {
+                ocrActive_ = true;
+                if (ocrResult_.fullText.empty()) {
+                    std::wstring tip = ocrResult_.engineName + L": 未检测到文字，可点上方 D视觉 / B离线 / A快识 切换";
+                    if (!ocrResult_.fallbackNote.empty()) tip += L" (" + ocrResult_.fallbackNote + L")";
+                    toast_.Show(std::move(tip), 2800);
+                } else {
+                    std::wstring tip = ocrResult_.engineName + L" 完成 (" + std::to_wstring(ocrResult_.elapsedMs) +
+                        L" ms)，点词可复制或点上方切换 D/B/A 引擎";
+                    if (!ocrResult_.fallbackNote.empty()) tip += L" | " + ocrResult_.fallbackNote;
+                    toast_.Show(std::move(tip), 3200);
+                }
+            } else {
+                ocrActive_ = true; // keep A/B/D switcher visible so user can switch tier
+                toast_.Show(ocrResult_.engineName + L" 失败: " + ocrResult_.errorMessage, 3400, true);
+            }
+            LayoutUI();
+            SetTimer(hwnd_, kToastTimerId, 3400, nullptr);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
     }
 
+    case WM_APP_ED_COMMIT_TEXT:
+        CommitTextInput();
+        Render();
+        return 0;
+
+    case WM_APP_ED_CANCEL_TEXT:
+        CancelTextInput();
+        Render();
+        return 0;
+
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == textEditHwnd_ && textEditBg_) {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            float lum = 0.299f * activeColor_.r + 0.587f * activeColor_.g + 0.114f * activeColor_.b;
+            SetTextColor(hdc, RGB(
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.r * 255.0f)), 0, 255)),
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.g * 255.0f)), 0, 255)),
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.b * 255.0f)), 0, 255))));
+            SetBkColor(hdc, lum > 0.45f ? RGB(24, 26, 32) : RGB(250, 250, 252));
+            return reinterpret_cast<LRESULT>(textEditBg_);
+        }
+        break;
+
+    case WM_CAPTURECHANGED:
+        panning_ = false;
+        draggingCrop_ = false;
+        draggingSelected_ = false;
+        dragSnapshotPushed_ = false;
+        drawing_ = false;
+        pressedBtn_ = -1;
+        return 0;
+
+    case WM_DPICHANGED: {
+        const auto* rc = reinterpret_cast<const RECT*>(lp);
+        if (rc) {
+            SetWindowPos(hwnd_, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LayoutUI();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+        RefreshThemeCache();
+        ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+
     case WM_KEYDOWN: {
-        if (textInputActive_) {
-            if (wp == VK_ESCAPE) { textInputActive_ = false; textBuffer_.clear(); Render(); return 0; }
+        if (textEditHwnd_) {
+            if (wp == VK_ESCAPE) { CancelTextInput(); Render(); return 0; }
             return 0;
         }
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
@@ -1094,6 +1303,8 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (ctrl && wp == 'V') {
             PixelBuffer pasted;
             if (ClipboardUtil::GetImage(pasted, hwnd_)) {
+                CancelOcrWorker();
+                PushImageUndoState();
                 sourcePixels_ = std::move(pasted);
                 annotations_.Clear();
                 ocrActive_ = false;
@@ -1136,7 +1347,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kToastTimerId) {
             KillTimer(hwnd_, kToastTimerId);
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
         } else if (wp == kVerifyTimerId) {
             KillTimer(hwnd_, kVerifyTimerId);
             if (verifyPending_ && !verifyOutPng_.empty()) {
@@ -1157,10 +1368,14 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY: {
+        CancelOcrWorker();
+        CancelTextInput();
         sourceBitmap_.Reset();
         d2d_.Shutdown();
         sourcePixels_.Clear();
         annotations_.Clear();
+        imgUndoStack_.clear();
+        imgRedoStack_.clear();
         --g_editorCount;
         auto cb = std::move(callbacks_.onClosed);
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);

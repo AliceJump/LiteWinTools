@@ -76,9 +76,13 @@ class ImageCodec {
 public:
     static bool IsSupportedExtension(std::wstring_view extLower);
     static std::wstring GetExtensionLower(std::wstring_view path);
+    static bool IsWebpEncodeSupported();
 
     // Load full image (optionally downscale if maxDimension > 0 to cap RAM on huge images)
     static bool LoadImageFile(const std::wstring& path, DecodedImage& out, int maxDimension = 0, bool loadAllFrames = true);
+
+    // Load full image directly from compressed file bytes in memory (preserves EXIF, GIF/WebP/TIFF frames, SVG/TGA/PNM)
+    static bool LoadImageFromMemory(const uint8_t* data, size_t size, const std::wstring& virtualPath, DecodedImage& out, int maxDimension = 0, bool loadAllFrames = true);
 
     // Load compact thumbnail directly via WIC scaler (minimal RAM)
     static bool LoadThumbnail(const std::wstring& path, int maxSide, PixelBuffer& outPremul);

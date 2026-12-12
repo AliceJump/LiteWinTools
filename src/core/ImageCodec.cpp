@@ -5,6 +5,8 @@
 #include <fstream>
 #include <sstream>
 #include <cwctype>
+#include <cctype>
+#include <cstring>
 #include <unordered_set>
 #include <cmath>
 
@@ -325,28 +327,73 @@ void AlphaCompositePremulOver(PixelBuffer& canvas, const PixelBuffer& frame, int
     }
 }
 
-bool LoadSvgFile(const std::wstring& path, DecodedImage& out) {
-    std::ifstream ifs(path, std::ios::binary);
+bool ReadWholeFileBytes(const std::wstring& path, std::vector<uint8_t>& outBytes) {
+    outBytes.clear();
+    std::ifstream ifs(path, std::ios::binary | std::ios::ate);
     if (!ifs) return false;
-    std::string data((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (data.empty()) return false;
+    auto sz = ifs.tellg();
+    if (sz <= 0 || sz > 512LL * 1024 * 1024) return false;
+    outBytes.resize(static_cast<size_t>(sz));
+    ifs.seekg(0);
+    return static_cast<bool>(ifs.read(reinterpret_cast<char*>(outBytes.data()), sz));
+}
+
+bool ParseSvgLengthAttr(const std::string& hdr, const char* attrName, double& outVal) {
+    size_t pos = 0;
+    size_t nameLen = std::strlen(attrName);
+    while ((pos = hdr.find(attrName, pos)) != std::string::npos) {
+        bool leftOk = (pos == 0 || std::isspace(static_cast<unsigned char>(hdr[pos - 1])));
+        size_t after = pos + nameLen;
+        while (after < hdr.size() && std::isspace(static_cast<unsigned char>(hdr[after]))) ++after;
+        if (leftOk && after < hdr.size() && hdr[after] == '=') {
+            ++after;
+            while (after < hdr.size() && std::isspace(static_cast<unsigned char>(hdr[after]))) ++after;
+            if (after < hdr.size() && (hdr[after] == '"' || hdr[after] == '\'')) {
+                char q = hdr[after++];
+                size_t q2 = hdr.find(q, after);
+                if (q2 != std::string::npos) {
+                    std::string val = hdr.substr(after, q2 - after);
+                    if (val.find('%') == std::string::npos) {
+                        double num = std::atof(val.c_str());
+                        if (num > 0.0 && num <= 16384.0) {
+                            outVal = num;
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        pos += nameLen;
+    }
+    return false;
+}
+
+bool LoadSvgFromMemory(const uint8_t* data, size_t size, const std::wstring& path, DecodedImage& out) {
+    if (!data || size == 0) return false;
+    std::string svgStr(reinterpret_cast<const char*>(data), size);
 
     out = DecodedImage{};
     FillBasicFileMeta(path, out.meta);
+    if (out.meta.fileSize == 0) out.meta.fileSize = size;
     out.isSvg = true;
-    out.svgUtf8 = std::move(data);
+    out.svgUtf8 = std::move(svgStr);
     out.meta.formatName = L"SVG (Vector)";
     out.meta.width = 800;
     out.meta.height = 600;
     out.meta.frameCount = 1;
 
-    // Best-effort parse viewBox or width/height attributes from <svg ...>
-    auto svgPos = out.svgUtf8.find("<svg");
+    // Case-insensitive search for <svg ...>
+    std::string lowerPrefix = out.svgUtf8.substr(0, std::min<size_t>(out.svgUtf8.size(), 8192));
+    for (char& c : lowerPrefix) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto svgPos = lowerPrefix.find("<svg");
     if (svgPos != std::string::npos) {
         auto endTag = out.svgUtf8.find('>', svgPos);
         if (endTag != std::string::npos) {
             std::string hdr = out.svgUtf8.substr(svgPos, endTag - svgPos);
-            auto vb = hdr.find("viewBox");
+            bool gotDims = false;
+            std::string hdrLow = hdr;
+            for (char& c : hdrLow) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+            auto vb = hdrLow.find("viewbox");
             if (vb != std::string::npos) {
                 auto q1 = hdr.find_first_of("\"'", vb);
                 auto q2 = (q1 != std::string::npos) ? hdr.find(hdr[q1], q1 + 1) : std::string::npos;
@@ -356,9 +403,17 @@ bool LoadSvgFile(const std::wstring& path, DecodedImage& out) {
                     std::istringstream iss(vbs);
                     double vx = 0, vy = 0, vw = 0, vh = 0;
                     if ((iss >> vx >> vy >> vw >> vh) && vw > 0 && vh > 0) {
-                        out.meta.width = static_cast<int>(std::lround(vw));
-                        out.meta.height = static_cast<int>(std::lround(vh));
+                        out.meta.width = std::max(1, static_cast<int>(std::lround(vw)));
+                        out.meta.height = std::max(1, static_cast<int>(std::lround(vh)));
+                        gotDims = true;
                     }
+                }
+            }
+            if (!gotDims) {
+                double aw = 0.0, ah = 0.0;
+                if (ParseSvgLengthAttr(hdrLow, "width", aw) && ParseSvgLengthAttr(hdrLow, "height", ah)) {
+                    out.meta.width = std::max(1, static_cast<int>(std::lround(aw)));
+                    out.meta.height = std::max(1, static_cast<int>(std::lround(ah)));
                 }
             }
         }
@@ -366,11 +421,8 @@ bool LoadSvgFile(const std::wstring& path, DecodedImage& out) {
     return true;
 }
 
-bool LoadTgaFile(const std::wstring& path, DecodedImage& out) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    std::vector<uint8_t> buf((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-    if (buf.size() < 18) return false;
+bool LoadTgaFromMemory(const uint8_t* buf, size_t bufSize, const std::wstring& path, DecodedImage& out, int maxDimension) {
+    if (!buf || bufSize < 18) return false;
 
     uint8_t idLen = buf[0];
     uint8_t colorMapType = buf[1];
@@ -380,123 +432,200 @@ bool LoadTgaFile(const std::wstring& path, DecodedImage& out) {
     uint8_t bpp = buf[16];
     uint8_t desc = buf[17];
     if (colorMapType != 0 || width <= 0 || height <= 0 || width > 16384 || height > 16384) return false;
-    if (imgType != 2 && imgType != 3 && imgType != 10) return false;
+    if (static_cast<uint64_t>(width) * static_cast<uint64_t>(height) > 67108864ULL) return false; // 64MP cap
+    if (imgType != 2 && imgType != 3 && imgType != 10 && imgType != 11) return false;
     if (bpp != 8 && bpp != 24 && bpp != 32) return false;
 
     size_t pos = 18 + idLen;
-    if (pos >= buf.size()) return false;
+    if (pos >= bufSize) return false;
 
     bool topDown = (desc & 0x20) != 0;
+    bool rightToLeft = (desc & 0x10) != 0;
+    uint8_t alphaBits = desc & 0x0F;
     int bytesPerPx = bpp / 8;
     PixelBuffer pb;
     pb.Allocate(width, height, false);
+    if (!pb.Valid()) return false;
 
     size_t totalPx = static_cast<size_t>(width) * height;
     std::vector<uint8_t> raw(totalPx * bytesPerPx);
     if (imgType == 2 || imgType == 3) {
-        if (pos + raw.size() > buf.size()) return false;
-        std::memcpy(raw.data(), buf.data() + pos, raw.size());
+        if (pos + raw.size() > bufSize) return false;
+        std::memcpy(raw.data(), buf + pos, raw.size());
     } else {
-        // RLE type 10
+        // RLE type 10 (truecolor) / 11 (grayscale)
         size_t pxWritten = 0;
-        while (pxWritten < totalPx && pos < buf.size()) {
+        while (pxWritten < totalPx && pos < bufSize) {
             uint8_t pkt = buf[pos++];
             size_t cnt = (pkt & 0x7F) + 1;
             if (pkt & 0x80) {
-                if (pos + bytesPerPx > buf.size()) return false;
+                if (pos + bytesPerPx > bufSize) return false;
                 for (size_t i = 0; i < cnt && pxWritten < totalPx; ++i, ++pxWritten) {
-                    std::memcpy(raw.data() + pxWritten * bytesPerPx, buf.data() + pos, bytesPerPx);
+                    std::memcpy(raw.data() + pxWritten * bytesPerPx, buf + pos, bytesPerPx);
                 }
                 pos += bytesPerPx;
             } else {
-                if (pos + cnt * bytesPerPx > buf.size()) return false;
+                if (pos + cnt * bytesPerPx > bufSize) return false;
                 size_t copyCnt = std::min(cnt, totalPx - pxWritten);
-                std::memcpy(raw.data() + pxWritten * bytesPerPx, buf.data() + pos, copyCnt * bytesPerPx);
+                std::memcpy(raw.data() + pxWritten * bytesPerPx, buf + pos, copyCnt * bytesPerPx);
                 pxWritten += copyCnt;
                 pos += cnt * bytesPerPx;
             }
         }
     }
 
+    bool anyAlpha = false;
     for (int y = 0; y < height; ++y) {
         int dstY = topDown ? y : (height - 1 - y);
         uint8_t* dst = pb.Row(dstY);
         const uint8_t* src = raw.data() + static_cast<size_t>(y) * width * bytesPerPx;
         for (int x = 0; x < width; ++x) {
+            int dx = rightToLeft ? (width - 1 - x) : x;
             if (bytesPerPx == 1) {
                 uint8_t v = src[x];
-                dst[x * 4 + 0] = v; dst[x * 4 + 1] = v; dst[x * 4 + 2] = v; dst[x * 4 + 3] = 255;
+                dst[dx * 4 + 0] = v; dst[dx * 4 + 1] = v; dst[dx * 4 + 2] = v; dst[dx * 4 + 3] = 255;
             } else if (bytesPerPx == 3) {
-                dst[x * 4 + 0] = src[x * 3 + 0];
-                dst[x * 4 + 1] = src[x * 3 + 1];
-                dst[x * 4 + 2] = src[x * 3 + 2];
-                dst[x * 4 + 3] = 255;
+                dst[dx * 4 + 0] = src[x * 3 + 0];
+                dst[dx * 4 + 1] = src[x * 3 + 1];
+                dst[dx * 4 + 2] = src[x * 3 + 2];
+                dst[dx * 4 + 3] = 255;
             } else {
-                dst[x * 4 + 0] = src[x * 4 + 0];
-                dst[x * 4 + 1] = src[x * 4 + 1];
-                dst[x * 4 + 2] = src[x * 4 + 2];
-                dst[x * 4 + 3] = src[x * 4 + 3];
+                dst[dx * 4 + 0] = src[x * 4 + 0];
+                dst[dx * 4 + 1] = src[x * 4 + 1];
+                dst[dx * 4 + 2] = src[x * 4 + 2];
+                uint8_t a = (alphaBits == 0) ? 255 : src[x * 4 + 3];
+                dst[dx * 4 + 3] = a;
+                if (a != 0) anyAlpha = true;
             }
         }
     }
-    pb.ConvertToPremultiplied();
+    if (bytesPerPx == 4 && !anyAlpha) pb.EnsureOpaqueAlpha();
+    else pb.ConvertToPremultiplied();
+
+    if (maxDimension > 0 && (pb.width > maxDimension || pb.height > maxDimension)) {
+        double sc = static_cast<double>(maxDimension) / static_cast<double>(std::max(pb.width, pb.height));
+        int nw = std::max(1, static_cast<int>(std::lround(pb.width * sc)));
+        int nh = std::max(1, static_cast<int>(std::lround(pb.height * sc)));
+        PixelBuffer scaled;
+        if (ImageCodec::ResizePixels(pb, nw, nh, scaled)) pb = std::move(scaled);
+    }
 
     out = DecodedImage{};
     FillBasicFileMeta(path, out.meta);
+    if (out.meta.fileSize == 0) out.meta.fileSize = bufSize;
     out.meta.formatName = L"TGA";
-    out.meta.width = width;
-    out.meta.height = height;
+    out.meta.width = pb.width;
+    out.meta.height = pb.height;
     out.meta.bpp = bpp;
     out.frames.push_back({ std::move(pb), 100 });
     return true;
 }
 
-bool LoadPnmFile(const std::wstring& path, DecodedImage& out) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs) return false;
-    auto readToken = [&]() -> std::string {
+bool LoadPnmFromMemory(const uint8_t* data, size_t size, const std::wstring& path, DecodedImage& out, int maxDimension) {
+    if (!data || size < 5) return false;
+    size_t pos = 0;
+
+    auto readToken = [&](bool consumeSingleNewlinePair = false) -> std::string {
         std::string tok;
-        char c = 0;
-        while (ifs.get(c)) {
+        while (pos < size) {
+            uint8_t c = data[pos];
             if (c == '#') {
-                std::string dummy;
-                std::getline(ifs, dummy);
+                while (pos < size && data[pos] != '\n') ++pos;
+                if (pos < size) ++pos;
                 continue;
             }
-            if (!std::isspace(static_cast<unsigned char>(c))) {
-                tok.push_back(c);
-                while (ifs.get(c) && !std::isspace(static_cast<unsigned char>(c))) {
-                    tok.push_back(c);
-                }
-                break;
+            if (!std::isspace(c)) break;
+            ++pos;
+        }
+        while (pos < size && !std::isspace(data[pos]) && data[pos] != '#') {
+            tok.push_back(static_cast<char>(data[pos++]));
+        }
+        if (consumeSingleNewlinePair && pos < size) {
+            // Binary P4/P5/P6 header terminates with a single whitespace byte (handle Windows \r\n safely)
+            if (data[pos] == '\r' && pos + 1 < size && data[pos + 1] == '\n') {
+                pos += 2;
+            } else if (std::isspace(data[pos])) {
+                ++pos;
             }
         }
         return tok;
     };
+
     std::string magic = readToken();
-    if (magic != "P5" && magic != "P6" && magic != "P2" && magic != "P3") return false;
+    if (magic != "P1" && magic != "P2" && magic != "P3" && magic != "P4" && magic != "P5" && magic != "P6") {
+        return false;
+    }
+    bool isPbm = (magic == "P1" || magic == "P4");
+    bool isBinary = (magic == "P4" || magic == "P5" || magic == "P6");
     int w = std::atoi(readToken().c_str());
-    int h = std::atoi(readToken().c_str());
-    int maxv = std::atoi(readToken().c_str());
+    int h = std::atoi(readToken(isPbm && isBinary).c_str());
+    int maxv = 1;
+    if (!isPbm) {
+        maxv = std::atoi(readToken(isBinary).c_str());
+    }
     if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || maxv <= 0 || maxv > 65535) return false;
+    if (static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 67108864ULL) return false;
 
     PixelBuffer pb;
     pb.Allocate(w, h, true);
-    if (magic == "P6" || magic == "P5") {
-        int ch = (magic == "P6") ? 3 : 1;
-        std::vector<uint8_t> raw(static_cast<size_t>(w) * h * ch);
-        ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-        if (ifs.gcount() < static_cast<std::streamsize>(raw.size())) return false;
+    if (!pb.Valid()) return false;
+
+    if (magic == "P4") {
+        size_t rowBytes = (static_cast<size_t>(w) + 7) / 8;
+        if (pos + rowBytes * static_cast<size_t>(h) > size) return false;
+        for (int y = 0; y < h; ++y) {
+            const uint8_t* srcRow = data + pos + static_cast<size_t>(y) * rowBytes;
+            uint8_t* dst = pb.Row(y);
+            for (int x = 0; x < w; ++x) {
+                bool black = ((srcRow[x >> 3] >> (7 - (x & 7))) & 1) != 0;
+                uint8_t v = black ? 0 : 255;
+                dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = v;
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    } else if (magic == "P1") {
         for (int y = 0; y < h; ++y) {
             uint8_t* dst = pb.Row(y);
-            const uint8_t* src = raw.data() + static_cast<size_t>(y) * w * ch;
+            for (int x = 0; x < w; ++x) {
+                while (pos < size) {
+                    if (data[pos] == '#') {
+                        while (pos < size && data[pos] != '\n') ++pos;
+                    } else if (data[pos] == '0' || data[pos] == '1') {
+                        break;
+                    }
+                    if (pos < size) ++pos;
+                }
+                if (pos >= size) return false;
+                uint8_t v = (data[pos++] == '1') ? 0 : 255;
+                dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = v;
+                dst[x * 4 + 3] = 255;
+            }
+        }
+    } else if (magic == "P6" || magic == "P5") {
+        int ch = (magic == "P6") ? 3 : 1;
+        int bps = (maxv > 255) ? 2 : 1;
+        size_t need = static_cast<size_t>(w) * static_cast<size_t>(h) * static_cast<size_t>(ch) * static_cast<size_t>(bps);
+        if (pos + need > size) return false;
+        const uint8_t* raw = data + pos;
+        auto readSample = [&](size_t idx) -> uint8_t {
+            if (bps == 1) {
+                uint32_t v = raw[idx];
+                return (maxv == 255) ? static_cast<uint8_t>(v) : static_cast<uint8_t>(Clamp<int>(static_cast<int>(v * 255 / maxv), 0, 255));
+            }
+            uint32_t v = (static_cast<uint32_t>(raw[idx * 2]) << 8) | static_cast<uint32_t>(raw[idx * 2 + 1]);
+            return static_cast<uint8_t>(Clamp<int>(static_cast<int>((v * 255ULL) / static_cast<uint32_t>(maxv)), 0, 255));
+        };
+        for (int y = 0; y < h; ++y) {
+            uint8_t* dst = pb.Row(y);
+            size_t rowOff = static_cast<size_t>(y) * static_cast<size_t>(w) * static_cast<size_t>(ch);
             for (int x = 0; x < w; ++x) {
                 if (ch == 3) {
-                    dst[x * 4 + 0] = src[x * 3 + 2];
-                    dst[x * 4 + 1] = src[x * 3 + 1];
-                    dst[x * 4 + 2] = src[x * 3 + 0];
+                    dst[x * 4 + 2] = readSample(rowOff + static_cast<size_t>(x) * 3 + 0);
+                    dst[x * 4 + 1] = readSample(rowOff + static_cast<size_t>(x) * 3 + 1);
+                    dst[x * 4 + 0] = readSample(rowOff + static_cast<size_t>(x) * 3 + 2);
                 } else {
-                    dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = src[x];
+                    uint8_t v = readSample(rowOff + static_cast<size_t>(x));
+                    dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = v;
                 }
                 dst[x * 4 + 3] = 255;
             }
@@ -507,14 +636,18 @@ bool LoadPnmFile(const std::wstring& path, DecodedImage& out) {
             uint8_t* dst = pb.Row(y);
             for (int x = 0; x < w; ++x) {
                 if (ch == 3) {
-                    int r = std::atoi(readToken().c_str()) * 255 / maxv;
-                    int g = std::atoi(readToken().c_str()) * 255 / maxv;
-                    int b = std::atoi(readToken().c_str()) * 255 / maxv;
+                    std::string tr = readToken(), tg = readToken(), tb = readToken();
+                    if (tr.empty() || tg.empty() || tb.empty()) return false;
+                    int r = std::atoi(tr.c_str()) * 255 / maxv;
+                    int g = std::atoi(tg.c_str()) * 255 / maxv;
+                    int b = std::atoi(tb.c_str()) * 255 / maxv;
                     dst[x * 4 + 0] = static_cast<uint8_t>(Clamp(b, 0, 255));
                     dst[x * 4 + 1] = static_cast<uint8_t>(Clamp(g, 0, 255));
                     dst[x * 4 + 2] = static_cast<uint8_t>(Clamp(r, 0, 255));
                 } else {
-                    int v = std::atoi(readToken().c_str()) * 255 / maxv;
+                    std::string tv = readToken();
+                    if (tv.empty()) return false;
+                    int v = std::atoi(tv.c_str()) * 255 / maxv;
                     uint8_t u = static_cast<uint8_t>(Clamp(v, 0, 255));
                     dst[x * 4 + 0] = dst[x * 4 + 1] = dst[x * 4 + 2] = u;
                 }
@@ -523,53 +656,33 @@ bool LoadPnmFile(const std::wstring& path, DecodedImage& out) {
         }
     }
 
+    if (maxDimension > 0 && (pb.width > maxDimension || pb.height > maxDimension)) {
+        double sc = static_cast<double>(maxDimension) / static_cast<double>(std::max(pb.width, pb.height));
+        int nw = std::max(1, static_cast<int>(std::lround(pb.width * sc)));
+        int nh = std::max(1, static_cast<int>(std::lround(pb.height * sc)));
+        PixelBuffer scaled;
+        if (ImageCodec::ResizePixels(pb, nw, nh, scaled)) pb = std::move(scaled);
+    }
+
     out = DecodedImage{};
     FillBasicFileMeta(path, out.meta);
-    out.meta.formatName = (magic == "P6" || magic == "P3") ? L"PPM" : L"PGM";
-    out.meta.width = w;
-    out.meta.height = h;
+    if (out.meta.fileSize == 0) out.meta.fileSize = size;
+    out.meta.formatName = isPbm ? L"PBM" : ((magic == "P6" || magic == "P3") ? L"PPM" : L"PGM");
+    out.meta.width = pb.width;
+    out.meta.height = pb.height;
     out.frames.push_back({ std::move(pb), 100 });
     return true;
 }
 
-} // namespace
-
-std::wstring ImageCodec::GetExtensionLower(std::wstring_view path) {
-    auto dot = path.find_last_of(L'.');
-    if (dot == std::wstring_view::npos) return {};
-    std::wstring ext(path.substr(dot));
-    for (auto& c : ext) c = static_cast<wchar_t>(std::towlower(c));
-    return ext;
-}
-
-bool ImageCodec::IsSupportedExtension(std::wstring_view extLower) {
-    static const std::unordered_set<std::wstring_view> kExts = {
-        L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".bmp", L".dib",
-        L".gif", L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif",
-        L".avif", L".jxl", L".dds", L".wdp", L".hdp", L".jxr", L".svg",
-        L".tga", L".ppm", L".pgm",
-        // Common camera RAW formats supported by Windows Raw Image Extension
-        L".dng", L".cr2", L".cr3", L".crw", L".nef", L".nrw", L".arw",
-        L".raf", L".orf", L".rw2", L".pef", L".srw", L".raw", L".sr2"
-    };
-    return kExts.count(extLower) > 0;
-}
-
-bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int maxDimension, bool loadAllFrames) {
-    auto ext = GetExtensionLower(path);
-    if (ext == L".svg") return LoadSvgFile(path, out);
-    if (ext == L".tga") return LoadTgaFile(path, out);
-    if (ext == L".ppm" || ext == L".pgm") return LoadPnmFile(path, out);
-
-    ScopedComInit com;
-    auto factory = CreateWicFactory();
-    if (!factory) return false;
-
-    ComPtr<IWICBitmapDecoder> decoder;
-    HRESULT hr = factory->CreateDecoderFromFilename(
-        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.ReleaseAndGetAddressOf());
-    if (FAILED(hr) || !decoder) return false;
-
+bool DecodeWicDecoder(
+    IWICImagingFactory2* factory,
+    IWICBitmapDecoder* decoder,
+    const std::wstring& path,
+    const std::wstring& ext,
+    size_t fallbackFileSize,
+    DecodedImage& out,
+    int maxDimension,
+    bool loadAllFrames) {
     UINT frameCount = 0;
     if (FAILED(decoder->GetFrameCount(&frameCount)) || frameCount == 0) return false;
 
@@ -578,6 +691,7 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
 
     out = DecodedImage{};
     FillBasicFileMeta(path, out.meta);
+    if (out.meta.fileSize == 0 && fallbackFileSize > 0) out.meta.fileSize = fallbackFileSize;
     out.meta.formatName = FormatNameFromGuid(containerGuid, ext);
     out.meta.frameCount = static_cast<int>(frameCount);
 
@@ -589,9 +703,9 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
 
     bool isGif = (containerGuid == GUID_ContainerFormatGif);
     bool isWebp = (containerGuid == GUID_ContainerFormatWebp);
+    constexpr uint64_t kMaxAnimBytes = 128ULL * 1024 * 1024;
 
     if (isGif && frameCount > 1 && loadAllFrames) {
-        // Proper GIF logical canvas compositing with disposal modes
         int canvasW = 0, canvasH = 0;
         ComPtr<IWICMetadataQueryReader> decMeta;
         if (SUCCEEDED(decoder->GetMetadataQueryReader(decMeta.ReleaseAndGetAddressOf())) && decMeta) {
@@ -609,10 +723,17 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
         firstFrame->GetSize(&fw0, &fh0);
         if (canvasW <= 0) canvasW = static_cast<int>(fw0);
         if (canvasH <= 0) canvasH = static_cast<int>(fh0);
+        if (canvasW <= 0 || canvasH <= 0) return false;
 
-        // Cap decoded frames to keep RAM bounded on huge GIFs
-        const uint64_t kMaxAnimBytes = 128ULL * 1024 * 1024;
-        uint64_t frameBytes = static_cast<uint64_t>(canvasW) * canvasH * 4;
+        int outW = canvasW, outH = canvasH;
+        bool needScale = (maxDimension > 0 && (canvasW > maxDimension || canvasH > maxDimension));
+        if (needScale) {
+            double sc = static_cast<double>(maxDimension) / static_cast<double>(std::max(canvasW, canvasH));
+            outW = std::max(1, static_cast<int>(std::lround(canvasW * sc)));
+            outH = std::max(1, static_cast<int>(std::lround(canvasH * sc)));
+        }
+
+        uint64_t frameBytes = static_cast<uint64_t>(outW) * static_cast<uint64_t>(outH) * 4ULL;
         UINT maxFrames = frameCount;
         if (frameBytes > 0 && frameBytes * maxFrames > kMaxAnimBytes) {
             maxFrames = std::max(1u, static_cast<UINT>(kMaxAnimBytes / frameBytes));
@@ -620,6 +741,7 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
 
         PixelBuffer canvas;
         canvas.Allocate(canvasW, canvasH, true);
+        if (!canvas.Valid()) return false;
         PixelBuffer savedPrev;
 
         for (UINT i = 0; i < maxFrames; ++i) {
@@ -637,16 +759,24 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
             }
 
             PixelBuffer sub;
-            if (!ConvertWicFrameToPremul(factory.Get(), fr.Get(), 1, 0, sub)) continue;
+            if (!ConvertWicFrameToPremul(factory, fr.Get(), 1, 0, sub)) continue;
 
             if (disposal == 3) savedPrev = canvas;
             AlphaCompositePremulOver(canvas, sub, left, top);
 
             uint32_t delayMs = (delayCs <= 1) ? 100u : static_cast<uint32_t>(delayCs) * 10u;
-            out.frames.push_back({ canvas, delayMs });
+            if (needScale) {
+                PixelBuffer scaled;
+                if (ImageCodec::ResizePixels(canvas, outW, outH, scaled)) {
+                    out.frames.push_back({ std::move(scaled), delayMs });
+                } else {
+                    out.frames.push_back({ canvas, delayMs });
+                }
+            } else {
+                out.frames.push_back({ canvas, delayMs });
+            }
 
             if (disposal == 2) {
-                // Clear frame rect to transparent
                 for (int y = 0; y < sub.height; ++y) {
                     int dy = top + y;
                     if (dy < 0 || dy >= canvas.height) continue;
@@ -659,24 +789,26 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
             }
         }
         out.isAnimated = out.frames.size() > 1;
-        out.meta.width = canvasW;
-        out.meta.height = canvasH;
+        out.meta.width = out.frames.empty() ? outW : out.frames[0].pixels.width;
+        out.meta.height = out.frames.empty() ? outH : out.frames[0].pixels.height;
         out.meta.frameCount = static_cast<int>(out.frames.size());
         return !out.frames.empty();
     }
 
-    // Standard single-frame, multi-page TIFF/ICO, or animated WebP
+    // Standard single-frame, multi-page TIFF/ICO, or animated WebP (with RAM budget cap)
     UINT toLoad = loadAllFrames ? std::min<UINT>(frameCount, 120u) : 1u;
+    uint64_t accumBytes = 0;
     for (UINT i = 0; i < toLoad; ++i) {
         ComPtr<IWICBitmapFrameDecode> fr;
         if (i == 0) fr = firstFrame;
         else if (FAILED(decoder->GetFrame(i, fr.ReleaseAndGetAddressOf()))) break;
 
         PixelBuffer pb;
-        if (!ConvertWicFrameToPremul(factory.Get(), fr.Get(), i == 0 ? out.meta.orientation : 1, maxDimension, pb)) {
+        if (!ConvertWicFrameToPremul(factory, fr.Get(), i == 0 ? out.meta.orientation : 1, maxDimension, pb)) {
             if (i == 0) return false;
             break;
         }
+        accumBytes += pb.pixels.size();
         uint32_t delayMs = 100;
         if (isWebp && frameCount > 1) {
             ComPtr<IWICMetadataQueryReader> fm;
@@ -689,26 +821,109 @@ bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int 
             }
         }
         out.frames.push_back({ std::move(pb), delayMs });
+        if (i > 0 && accumBytes >= kMaxAnimBytes) break;
     }
 
     if (out.frames.empty()) return false;
     out.meta.width = out.frames[0].pixels.width;
     out.meta.height = out.frames[0].pixels.height;
+    out.meta.frameCount = static_cast<int>(out.frames.size());
     out.isAnimated = (isGif || isWebp) && out.frames.size() > 1;
     out.isMultiPage = !out.isAnimated && out.frames.size() > 1;
     return true;
 }
 
+} // namespace
+
+std::wstring ImageCodec::GetExtensionLower(std::wstring_view path) {
+    auto dot = path.find_last_of(L'.');
+    if (dot == std::wstring_view::npos) return {};
+    std::wstring ext(path.substr(dot));
+    for (auto& c : ext) c = static_cast<wchar_t>(std::towlower(c));
+    return ext;
+}
+
+bool ImageCodec::IsWebpEncodeSupported() {
+    static const bool s_supported = []() {
+        ScopedComInit com;
+        auto factory = CreateWicFactory();
+        if (!factory) return false;
+        ComPtr<IWICBitmapEncoder> enc;
+        return SUCCEEDED(factory->CreateEncoder(GUID_ContainerFormatWebp, nullptr, enc.ReleaseAndGetAddressOf())) && enc != nullptr;
+    }();
+    return s_supported;
+}
+
+bool ImageCodec::IsSupportedExtension(std::wstring_view extLower) {
+    static const std::unordered_set<std::wstring_view> kExts = {
+        L".png", L".jpg", L".jpeg", L".jpe", L".jfif", L".bmp", L".dib",
+        L".gif", L".tif", L".tiff", L".ico", L".webp", L".heic", L".heif",
+        L".avif", L".jxl", L".dds", L".wdp", L".hdp", L".jxr", L".svg",
+        L".tga", L".ppm", L".pgm", L".pbm",
+        // Common camera RAW formats supported by Windows Raw Image Extension
+        L".dng", L".cr2", L".cr3", L".crw", L".nef", L".nrw", L".arw",
+        L".raf", L".orf", L".rw2", L".pef", L".srw", L".raw", L".sr2"
+    };
+    return kExts.count(extLower) > 0;
+}
+
+bool ImageCodec::LoadImageFromMemory(
+    const uint8_t* data,
+    size_t size,
+    const std::wstring& virtualPath,
+    DecodedImage& out,
+    int maxDimension,
+    bool loadAllFrames) {
+    if (!data || size == 0) return false;
+    auto ext = GetExtensionLower(virtualPath);
+    if (ext == L".svg") return LoadSvgFromMemory(data, size, virtualPath, out);
+    if (ext == L".tga") return LoadTgaFromMemory(data, size, virtualPath, out, maxDimension);
+    if (ext == L".ppm" || ext == L".pgm" || ext == L".pbm") return LoadPnmFromMemory(data, size, virtualPath, out, maxDimension);
+
+    ScopedComInit com;
+    auto factory = CreateWicFactory();
+    if (!factory) return false;
+
+    ComPtr<IWICStream> stream;
+    if (FAILED(factory->CreateStream(stream.ReleaseAndGetAddressOf()))) return false;
+    if (FAILED(stream->InitializeFromMemory(const_cast<BYTE*>(data), static_cast<DWORD>(size)))) return false;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    HRESULT hr = factory->CreateDecoderFromStream(
+        stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, decoder.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !decoder) return false;
+
+    return DecodeWicDecoder(factory.Get(), decoder.Get(), virtualPath, ext, size, out, maxDimension, loadAllFrames);
+}
+
+bool ImageCodec::LoadImageFile(const std::wstring& path, DecodedImage& out, int maxDimension, bool loadAllFrames) {
+    auto ext = GetExtensionLower(path);
+    if (ext == L".svg" || ext == L".tga" || ext == L".ppm" || ext == L".pgm" || ext == L".pbm") {
+        std::vector<uint8_t> bytes;
+        if (!ReadWholeFileBytes(path, bytes)) return false;
+        return LoadImageFromMemory(bytes.data(), bytes.size(), path, out, maxDimension, loadAllFrames);
+    }
+
+    ScopedComInit com;
+    auto factory = CreateWicFactory();
+    if (!factory) return false;
+
+    ComPtr<IWICBitmapDecoder> decoder;
+    HRESULT hr = factory->CreateDecoderFromFilename(
+        path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, decoder.ReleaseAndGetAddressOf());
+    if (FAILED(hr) || !decoder) return false;
+
+    return DecodeWicDecoder(factory.Get(), decoder.Get(), path, ext, 0, out, maxDimension, loadAllFrames);
+}
+
 bool ImageCodec::LoadThumbnail(const std::wstring& path, int maxSide, PixelBuffer& outPremul) {
     auto ext = GetExtensionLower(path);
-    if (ext == L".svg" || ext == L".tga" || ext == L".ppm" || ext == L".pgm") {
+    if (ext == L".svg") return false; // SVG thumbnails are rasterized natively on UI D2DContext
+    if (ext == L".tga" || ext == L".ppm" || ext == L".pgm" || ext == L".pbm") {
         DecodedImage tmp;
-        if (!LoadImageFile(path, tmp, maxSide, false)) return false;
-        if (tmp.isSvg) return false;
-        return ResizePixels(tmp.frames[0].pixels,
-            std::max(1, tmp.meta.width > tmp.meta.height ? maxSide : tmp.meta.width * maxSide / std::max(1, tmp.meta.height)),
-            std::max(1, tmp.meta.height >= tmp.meta.width ? maxSide : tmp.meta.height * maxSide / std::max(1, tmp.meta.width)),
-            outPremul);
+        if (!LoadImageFile(path, tmp, maxSide, false) || tmp.frames.empty()) return false;
+        outPremul = std::move(tmp.frames[0].pixels);
+        return outPremul.Valid();
     }
 
     ScopedComInit com;
@@ -773,75 +988,102 @@ bool ImageCodec::SaveImageFile(const PixelBuffer& pb, const std::wstring& path, 
     default: container = GUID_ContainerFormatPng; break;
     }
 
-    ComPtr<IWICBitmapEncoder> encoder;
-    HRESULT hr = factory->CreateEncoder(container, nullptr, encoder.ReleaseAndGetAddressOf());
-    if (FAILED(hr) && fmt == ImageSaveFormat::Webp) {
-        // Fallback to PNG if WebP encoder is unavailable
-        fmt = ImageSaveFormat::Png;
-        hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.ReleaseAndGetAddressOf());
-    }
-    if (FAILED(hr) || !encoder) return false;
+    // Atomic write via same-directory temp file so existing files are never corrupted on error
+    std::wstring tmpPath = path + L".litetmp_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64());
+    bool committed = false;
+    {
+        ComPtr<IWICBitmapEncoder> encoder;
+        HRESULT hr = factory->CreateEncoder(container, nullptr, encoder.ReleaseAndGetAddressOf());
+        if (FAILED(hr) || !encoder) return false;
 
-    ComPtr<IWICStream> stream;
-    if (FAILED(factory->CreateStream(stream.ReleaseAndGetAddressOf()))) return false;
-    if (FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))) return false;
-    if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) return false;
+        ComPtr<IWICStream> stream;
+        if (FAILED(factory->CreateStream(stream.ReleaseAndGetAddressOf()))) return false;
+        if (FAILED(stream->InitializeFromFilename(tmpPath.c_str(), GENERIC_WRITE))) return false;
+        if (FAILED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache))) {
+            stream.Reset();
+            DeleteFileW(tmpPath.c_str());
+            return false;
+        }
 
-    ComPtr<IWICBitmapFrameEncode> frame;
-    ComPtr<IPropertyBag2> props;
-    if (FAILED(encoder->CreateNewFrame(frame.ReleaseAndGetAddressOf(), props.ReleaseAndGetAddressOf()))) return false;
+        ComPtr<IWICBitmapFrameEncode> frame;
+        ComPtr<IPropertyBag2> props;
+        if (FAILED(encoder->CreateNewFrame(frame.ReleaseAndGetAddressOf(), props.ReleaseAndGetAddressOf()))) {
+            encoder.Reset(); stream.Reset(); DeleteFileW(tmpPath.c_str());
+            return false;
+        }
 
-    if (fmt == ImageSaveFormat::Jpeg && props) {
-        PROPBAG2 opt{};
-        opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
-        VARIANT var{};
-        VariantInit(&var);
-        var.vt = VT_R4;
-        var.fltVal = Clamp(jpegQuality, 10, 100) / 100.0f;
-        props->Write(1, &opt, &var);
-    }
+        if (fmt == ImageSaveFormat::Jpeg && props) {
+            PROPBAG2 opt{};
+            opt.pstrName = const_cast<LPOLESTR>(L"ImageQuality");
+            VARIANT var{};
+            VariantInit(&var);
+            var.vt = VT_R4;
+            var.fltVal = Clamp(jpegQuality, 10, 100) / 100.0f;
+            props->Write(1, &opt, &var);
+        }
 
-    if (FAILED(frame->Initialize(props.Get()))) return false;
-    if (FAILED(frame->SetSize(static_cast<UINT>(pb.width), static_cast<UINT>(pb.height)))) return false;
+        if (FAILED(frame->Initialize(props.Get())) ||
+            FAILED(frame->SetSize(static_cast<UINT>(pb.width), static_cast<UINT>(pb.height)))) {
+            frame.Reset(); encoder.Reset(); stream.Reset(); DeleteFileW(tmpPath.c_str());
+            return false;
+        }
 
-    PixelBuffer straight = pb.premultiplied ? pb.ToStraightAlphaCopy() : pb;
+        PixelBuffer straight = pb.premultiplied ? pb.ToStraightAlphaCopy() : pb;
 
-    if (fmt == ImageSaveFormat::Jpeg || fmt == ImageSaveFormat::Bmp) {
-        // Convert to 24bpp BGR on white/opaque background
-        WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
-        frame->SetPixelFormat(&pf);
-        int bgrStride = ((straight.width * 3 + 3) & ~3);
-        std::vector<uint8_t> bgr(static_cast<size_t>(bgrStride) * straight.height, 255);
-        for (int y = 0; y < straight.height; ++y) {
-            const uint8_t* src = straight.Row(y);
-            uint8_t* dst = bgr.data() + static_cast<size_t>(y) * bgrStride;
-            for (int x = 0; x < straight.width; ++x) {
-                uint32_t a = src[x * 4 + 3];
-                if (a == 255) {
-                    dst[x * 3 + 0] = src[x * 4 + 0];
-                    dst[x * 3 + 1] = src[x * 4 + 1];
-                    dst[x * 3 + 2] = src[x * 4 + 2];
-                } else {
-                    uint32_t inv = 255 - a;
-                    dst[x * 3 + 0] = static_cast<uint8_t>((src[x * 4 + 0] * a + 255 * inv) / 255);
-                    dst[x * 3 + 1] = static_cast<uint8_t>((src[x * 4 + 1] * a + 255 * inv) / 255);
-                    dst[x * 3 + 2] = static_cast<uint8_t>((src[x * 4 + 2] * a + 255 * inv) / 255);
+        if (fmt == ImageSaveFormat::Jpeg || fmt == ImageSaveFormat::Bmp) {
+            // Convert to 24bpp BGR on white/opaque background
+            WICPixelFormatGUID pf = GUID_WICPixelFormat24bppBGR;
+            frame->SetPixelFormat(&pf);
+            int bgrStride = ((straight.width * 3 + 3) & ~3);
+            std::vector<uint8_t> bgr(static_cast<size_t>(bgrStride) * straight.height, 255);
+            for (int y = 0; y < straight.height; ++y) {
+                const uint8_t* src = straight.Row(y);
+                uint8_t* dst = bgr.data() + static_cast<size_t>(y) * bgrStride;
+                for (int x = 0; x < straight.width; ++x) {
+                    uint32_t a = src[x * 4 + 3];
+                    if (a == 255) {
+                        dst[x * 3 + 0] = src[x * 4 + 0];
+                        dst[x * 3 + 1] = src[x * 4 + 1];
+                        dst[x * 3 + 2] = src[x * 4 + 2];
+                    } else {
+                        uint32_t inv = 255 - a;
+                        dst[x * 3 + 0] = static_cast<uint8_t>((src[x * 4 + 0] * a + 255 * inv) / 255);
+                        dst[x * 3 + 1] = static_cast<uint8_t>((src[x * 4 + 1] * a + 255 * inv) / 255);
+                        dst[x * 3 + 2] = static_cast<uint8_t>((src[x * 4 + 2] * a + 255 * inv) / 255);
+                    }
                 }
             }
+            if (FAILED(frame->WritePixels(static_cast<UINT>(straight.height), static_cast<UINT>(bgrStride),
+                static_cast<UINT>(bgr.size()), bgr.data()))) {
+                frame.Reset(); encoder.Reset(); stream.Reset(); DeleteFileW(tmpPath.c_str());
+                return false;
+            }
+        } else {
+            WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
+            frame->SetPixelFormat(&pf);
+            if (FAILED(frame->WritePixels(static_cast<UINT>(straight.height), static_cast<UINT>(straight.stride),
+                static_cast<UINT>(straight.pixels.size()), straight.pixels.data()))) {
+                frame.Reset(); encoder.Reset(); stream.Reset(); DeleteFileW(tmpPath.c_str());
+                return false;
+            }
         }
-        if (FAILED(frame->WritePixels(static_cast<UINT>(straight.height), static_cast<UINT>(bgrStride),
-            static_cast<UINT>(bgr.size()), bgr.data())))
-            return false;
-    } else {
-        WICPixelFormatGUID pf = GUID_WICPixelFormat32bppBGRA;
-        frame->SetPixelFormat(&pf);
-        if (FAILED(frame->WritePixels(static_cast<UINT>(straight.height), static_cast<UINT>(straight.stride),
-            static_cast<UINT>(straight.pixels.size()), straight.pixels.data())))
-            return false;
+
+        committed = SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+        props.Reset();
+        frame.Reset();
+        encoder.Reset();
+        stream.Reset();
     }
 
-    if (FAILED(frame->Commit())) return false;
-    return SUCCEEDED(encoder->Commit());
+    if (!committed) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    if (!MoveFileExW(tmpPath.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmpPath.c_str());
+        return false;
+    }
+    return true;
 }
 
 bool ImageCodec::EncodePngToMemory(const PixelBuffer& pb, std::vector<uint8_t>& outBytes) {

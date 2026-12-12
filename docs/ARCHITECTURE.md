@@ -18,11 +18,11 @@
 项目采用纯原生 **C++20 + Win32 + Direct3D 11 / Direct2D 1.3 + DirectWrite + WIC + Media Foundation + C++/WinRT + WinHTTP + ONNX Runtime C API（动态按需加载）** 构建，划分为三个编译目标：
 
 1. **`LiteCore.lib`（`src/core/`）**：共享核心静态库
-   - `D2DContext`：D3D11 / D2D1.3 Flip-Model SwapChain、离屏渲染与硬件/WARP 自适应上下文
-   - `Win11Theme` & `FluentUI` & `VectorIcons`：深浅色主题同步、DWM 原生圆角、纯 Direct2D 几何矢量图标与轻量 UI 原语
-   - `ImageCodec`：WIC 全格式解码/编码、EXIF Orientation (1–8) 自动旋转、ICC 色彩空间转换、GIF 多帧时序提取、Direct2D SVG 载体与原生 TGA / Netpbm (PPM/PGM/PBM) 编解码
-   - `OcrEngine` / `OcrOnnx` / `OcrVisionApi`：共享内存跨进程调度 + `D → B → A` 三层自动回退 OCR 管线
-   - `ClipboardUtil` / `Settings` / `MemoryGuard`：PNG + `CF_DIBV5` 双格式剪贴板、INI 持久化配置、工作集主动修剪与内存探针
+   - `D2DContext`：D3D11 / D2D1.3 Flip-Model SwapChain、设备丢失代际追踪（`deviceGeneration_`）全窗口资源自愈、常用 `IDWriteTextFormat` 与圆头 `ID2D1StrokeStyle` 缓存、离屏渲染与硬件/WARP 自适应上下文
+   - `Win11Theme` & `FluentUI` & `VectorIcons`：事件驱动深浅色主题缓存（零每帧注册表/DWM IPC 开销）、DWM 原生圆角、纯 Direct2D 几何矢量图标与轻量 UI 原语
+   - `ImageCodec`：WIC 全格式解码与同目录临时文件原子保存（`MoveFileExW`）、内存压缩流直接解码（`LoadImageFromMemory`）、WebP 编码能力运行时探测、EXIF Orientation (1–8) 自动旋转、ICC 色彩空间转换、GIF/WebP 多帧内存预算控制、Direct2D SVG 载体与原生 TGA / Netpbm (PPM/PGM/PBM，含 16-bit) 编解码
+   - `OcrEngine` / `OcrOnnx` / `OcrVisionApi`：后台异步可取消的共享内存跨进程调度 + `D → B → A` 三层自动回退 OCR 管线（含回退原因透传与精确词框能力标记 `hasAccurateBounds`）
+   - `ClipboardUtil` / `Settings` / `MemoryGuard`：带严格边界与整型溢出校验的 PNG + `CF_DIBV5` 双格式剪贴板、支持长路径与环境变量密钥（`LITE_OCR_API_KEY`）的 INI 配置、工作集主动修剪与内存探针
 2. **`LiteSnip.exe`（`src/snip/`）**：极速截图、聚光自由套索、非破坏性矢量标注、置顶贴图、悬浮 OCR 与 H.264 录屏工具
 3. **`LitePhotos.exe`（`src/photos/`）**：高帧率全格式看图、GPU 实时调色滤镜裁剪、双图同步对比与 EXIF/直方图分析器
 
@@ -41,8 +41,8 @@
 - 实测在连续执行 Tier A、Tier B 与 Tier D 识别前后，宿主进程私有内存增量接近 **0.00 MB**。
 - **三层自动回退引擎细节（`D → B → A`：优先高精度，逐级离线兜底）**：
   - **Tier A（`OcrEngine.cpp`）**：针对小尺寸截图自动 2× 双线性放大提升小字召回率，并通过 `CleanCjkSpaces` 消除中日韩字符与全角标点间的伪空格。
-  - **Tier B（`OcrOnnx.cpp`）**：零 OpenCV 纯 C++20 实现——白边填充防裁切、ImageNet 均值方差归一化、DBNet 概率图 8-连通域 BFS 聚类、Vatti Unclip 轴对齐扩张、多列行重叠阅读序排序、高度 48px 等比缩放及 CTC Greedy 解码。
-  - **Tier D（`OcrVisionApi.cpp`）**：零第三方网络库，基于系统 `winhttp.dll` 组装内存 PNG Base64 Data URI 请求并手写 RFC 8259 转义/解析器读取 `/v1/chat/completions` 响应，原生支持 HTTPS 与本地 HTTP 推理服务端。
+  - **Tier B（`OcrOnnx.cpp`）**：零 OpenCV 纯 C++20 实现——边缘像素复制填充（兼容深色界面截图）、ImageNet 均值方差归一化、高分屏 1440px 检测分辨率、DBNet 概率图 8-连通域 BFS 聚类、Vatti Unclip 轴对齐扩张、多列行重叠阅读序排序、高度 48px 等比缩放及 CTC Greedy 解码，并使用安全搜索路径加载 `onnxruntime.dll`。
+  - **Tier D（`OcrVisionApi.cpp`）**：零第三方网络库，基于系统 `winhttp.dll` 组装内存 PNG Base64 Data URI 请求，内置 RFC 8259 递归下降 JSON 解析器（支持字符串与多段数组 `content`、4 MB 响应上限与 Header 清洗）读取 `/v1/chat/completions` 响应，原生支持 HTTPS 与本地 HTTP 推理服务端。
 
 ### 3.3 无驱动膨胀渲染策略（WARP 默认 + 硬件 GPU 可选）
 - 在 Intel + NVIDIA 等双显卡平台上，创建硬件 `D3D_DRIVER_TYPE_HARDWARE` 设备会强制加载厂商着色器编译器与用户态驱动（常达 70–90 MB 私有内存）并可能唤醒独立显卡。
@@ -71,8 +71,8 @@ LiteWinTools/
 ├── third_party/
 │   └── onnxruntime/                  # ONNX Runtime C API 头文件（MIT）
 ├── tools/
-│   ├── gen_res.ps1                   # 零 rc.exe 依赖的原生 .res 生成器（多尺寸矢量图标 + PerMonitorV2 清单）
-│   └── download_ocr_models.ps1       # 一键下载并做 SHA-256 校验的 Tier B 模型拉取脚本
+│   ├── gen_res.ps1                   # 零 rc.exe 依赖的原生 .res 生成器（多尺寸矢量图标 + VS_VERSION_INFO + PerMonitorV2 清单）
+│   └── download_ocr_models.ps1       # 一键下载并做全量 SHA-256 校验的 Tier B 模型与运行时拉取脚本
 └── tests/
     └── verify_suite.ps1              # 端到端自动化验证与内存预算回归测试套件
 ```

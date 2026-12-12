@@ -38,6 +38,7 @@ public:
     bool EndDraw(bool vsync = true);
 
     bool IsValid() const noexcept { return d2dCtx_ != nullptr; }
+    uint64_t DeviceGeneration() const noexcept { return deviceGeneration_; }
     uint32_t Width() const noexcept { return width_; }
     uint32_t Height() const noexcept { return height_; }
     HWND Hwnd() const noexcept { return hwnd_; }
@@ -49,12 +50,23 @@ public:
     ID2D1DeviceContext5* DC() const noexcept { return d2dCtx_.Get(); }
     IDWriteFactory* DWrite() const noexcept { return dwrite_.Get(); }
     ID2D1SolidColorBrush* SolidBrush(const ColorF& c);
+    ID2D1StrokeStyle* RoundSolidStroke();
+    ID2D1StrokeStyle* RoundDashedStroke();
+    ID2D1StrokeStyle* LassoDashedStroke();
 
     ComPtr<IDWriteTextFormat> CreateTextFormat(
         float fontSizePx,
         DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
         DWRITE_PARAGRAPH_ALIGNMENT palign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        const wchar_t* family = L"Segoe UI");
+
+    IDWriteTextFormat* GetCachedTextFormat(
+        float fontSizePx,
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+        DWRITE_PARAGRAPH_ALIGNMENT palign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
+        bool ellipsis = false,
         const wchar_t* family = L"Segoe UI");
 
     ComPtr<ID2D1Bitmap1> CreateBitmapFromPixels(const PixelBuffer& pb);
@@ -86,9 +98,20 @@ private:
     bool CreateSwapChainResources(uint32_t width, uint32_t height);
     void ReleaseSwapChainTarget();
 
+    struct TextFormatCacheEntry {
+        int sizeQuarterPx = 0;
+        DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+        DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING;
+        DWRITE_PARAGRAPH_ALIGNMENT palign = DWRITE_PARAGRAPH_ALIGNMENT_CENTER;
+        bool ellipsis = false;
+        std::wstring family;
+        ComPtr<IDWriteTextFormat> format;
+    };
+
     HWND hwnd_ = nullptr;
     uint32_t width_ = 0;
     uint32_t height_ = 0;
+    uint64_t deviceGeneration_ = 0;
 
     ComPtr<ID3D11Device> d3dDevice_;
     ComPtr<ID3D11DeviceContext> d3dCtx_;
@@ -99,6 +122,10 @@ private:
     ComPtr<ID2D1Bitmap1> targetBitmap_;
     ComPtr<IDWriteFactory> dwrite_;
     ComPtr<ID2D1SolidColorBrush> solidBrush_;
+    ComPtr<ID2D1StrokeStyle> roundSolidStroke_;
+    ComPtr<ID2D1StrokeStyle> roundDashedStroke_;
+    ComPtr<ID2D1StrokeStyle> lassoDashedStroke_;
+    std::vector<TextFormatCacheEntry> textFormatCache_;
     PixelBuffer* nextCaptureTarget_ = nullptr;
 };
 

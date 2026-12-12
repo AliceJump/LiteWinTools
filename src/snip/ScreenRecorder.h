@@ -5,6 +5,7 @@
 #include "core/FluentUI.h"
 #include <atomic>
 #include <thread>
+#include <future>
 #include <functional>
 
 namespace lite {
@@ -30,20 +31,25 @@ public:
     bool IsRecording() const noexcept { return running_.load(); }
 
 private:
-    void CaptureThreadProc();
+    void CaptureThreadProc(std::promise<bool> initReady);
+    void CreateBorderWindow(HINSTANCE hInst);
+    void DestroyBorderWindow();
     void BuildBarButtons();
     void RenderBar();
     void FinishAndClose(bool keepFile);
 
     static LRESULT CALLBACK BarWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK BorderWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleBarMessage(UINT msg, WPARAM wp, LPARAM lp);
 
     HWND barHwnd_ = nullptr;
+    HWND borderHwnd_ = nullptr;
     D2DContext d2d_;
     std::vector<UIButton> buttons_;
     int hoveredBtn_ = -1;
     int pressedBtn_ = -1;
     bool draggingBar_ = false;
+    bool finishing_ = false;
     POINT dragOffset_{};
 
     RECT captureRect_{};

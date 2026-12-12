@@ -92,18 +92,30 @@ void ShowBalloon(TrayState& st, const wchar_t* title, const wchar_t* msg) {
     Shell_NotifyIconW(NIM_MODIFY, &st.nid);
 }
 
-void RegisterAllHotkeys(TrayState& st) {
+void RegisterAllHotkeys(TrayState& st, bool notifyConflicts) {
     UnregisterHotKey(st.hwnd, HK_REGION);
     UnregisterHotKey(st.hwnd, HK_FULLSCREEN);
     UnregisterHotKey(st.hwnd, HK_DELAY3);
     UnregisterHotKey(st.hwnd, HK_RECORD);
     UnregisterHotKey(st.hwnd, HK_OCR);
 
-    RegisterHotKey(st.hwnd, HK_REGION, st.settings.hkRegionMod | MOD_NOREPEAT, st.settings.hkRegionVk);
-    RegisterHotKey(st.hwnd, HK_FULLSCREEN, st.settings.hkFullMod | MOD_NOREPEAT, st.settings.hkFullVk);
-    RegisterHotKey(st.hwnd, HK_DELAY3, st.settings.hkDelayMod | MOD_NOREPEAT, st.settings.hkDelayVk);
-    RegisterHotKey(st.hwnd, HK_RECORD, st.settings.hkRecordMod | MOD_NOREPEAT, st.settings.hkRecordVk);
-    RegisterHotKey(st.hwnd, HK_OCR, st.settings.hkOcrMod | MOD_NOREPEAT, st.settings.hkOcrVk);
+    std::wstring conflicts;
+    auto regOne = [&](int id, uint32_t mod, uint32_t vk, const wchar_t* label) {
+        if (!RegisterHotKey(st.hwnd, id, mod | MOD_NOREPEAT, vk)) {
+            if (!conflicts.empty()) conflicts += L"、";
+            conflicts += label;
+        }
+    };
+    regOne(HK_REGION, st.settings.hkRegionMod, st.settings.hkRegionVk, L"区域截图(Alt+A)");
+    regOne(HK_FULLSCREEN, st.settings.hkFullMod, st.settings.hkFullVk, L"全屏(Alt+S)");
+    regOne(HK_DELAY3, st.settings.hkDelayMod, st.settings.hkDelayVk, L"延时(Alt+D)");
+    regOne(HK_RECORD, st.settings.hkRecordMod, st.settings.hkRecordVk, L"录屏(Alt+R)");
+    regOne(HK_OCR, st.settings.hkOcrMod, st.settings.hkOcrVk, L"OCR(Alt+O)");
+
+    if (notifyConflicts && !conflicts.empty()) {
+        std::wstring msg = L"以下全局快捷键已被其他程序占用：" + conflicts + L"\n仍可使用 Win+Shift+S / PrintScreen 或托盘菜单。";
+        ShowBalloon(st, L"LiteSnip 快捷键冲突提示", msg.c_str());
+    }
 }
 
 void SuppressStartMenuPopup() {
@@ -126,16 +138,38 @@ void ResetHookKeyStates() {
     g_swallowNextSUp = g_swallowNextTUp = g_swallowNextPrtScUp = false;
 }
 
-void SetWindowsPrintScreenSnipEnabled(bool enabled) {
+// Returns 0 or 1 if value exists, or 2 if the registry value did not exist
+int QueryWindowsPrintScreenSnipValue() {
+    DWORD val = 0;
+    DWORD cb = sizeof(val);
+    LONG r = RegGetValueW(HKEY_CURRENT_USER, L"Control Panel\\Keyboard",
+        L"PrintScreenKeyForSnippingEnabled", RRF_RT_REG_DWORD, nullptr, &val, &cb);
+    if (r == ERROR_SUCCESS) return val ? 1 : 0;
+    return 2;
+}
+
+void ApplyWindowsPrintScreenSnipValue(int state) {
     HKEY hKey = nullptr;
     if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Control Panel\\Keyboard", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hKey, nullptr) == ERROR_SUCCESS) {
-        DWORD val = enabled ? 1u : 0u;
-        RegSetValueExW(hKey, L"PrintScreenKeyForSnippingEnabled", 0, REG_DWORD,
-            reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        if (state == 2) {
+            RegDeleteValueW(hKey, L"PrintScreenKeyForSnippingEnabled");
+        } else {
+            DWORD val = (state != 0) ? 1u : 0u;
+            RegSetValueExW(hKey, L"PrintScreenKeyForSnippingEnabled", 0, REG_DWORD,
+                reinterpret_cast<const BYTE*>(&val), sizeof(val));
+        }
         RegCloseKey(hKey);
     }
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0,
         reinterpret_cast<LPARAM>(L"Policy"), SMTO_ABORTIFHUNG, 500, nullptr);
+}
+
+void RestoreWindowsPrintScreenSnip(TrayState& st) {
+    if (st.settings.origPrintScreenSnip >= 0 && st.settings.origPrintScreenSnip <= 2) {
+        ApplyWindowsPrintScreenSnipValue(st.settings.origPrintScreenSnip);
+        st.settings.origPrintScreenSnip = -1;
+        SettingsStore::SaveSnip(st.settings);
+    }
 }
 
 LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -166,10 +200,20 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
         }
 
         if (isDown) {
-            bool winDown = g_lwinDown || g_rwinDown || (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0);
-            bool shiftDown = g_lshiftDown || g_rshiftDown || ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
-            bool ctrlDown = g_lctrlDown || g_rctrlDown || ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
-            bool altDown = g_laltDown || g_raltDown || ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            // Reconcile against GetAsyncKeyState so missed KEYUP (e.g. Win+L lock screen / UAC) never leaves a modifier stuck!
+            bool asyncWin   = (((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0);
+            bool asyncShift = ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0);
+            bool asyncCtrl  = ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+            bool asyncAlt   = ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0);
+            if (!asyncWin)   { g_lwinDown = g_rwinDown = false; }
+            if (!asyncShift) { g_lshiftDown = g_rshiftDown = false; }
+            if (!asyncCtrl)  { g_lctrlDown = g_rctrlDown = false; }
+            if (!asyncAlt)   { g_laltDown = g_raltDown = false; }
+
+            bool winDown   = asyncWin   || g_lwinDown   || g_rwinDown;
+            bool shiftDown = asyncShift || g_lshiftDown || g_rshiftDown;
+            bool ctrlDown  = asyncCtrl  || g_lctrlDown  || g_rctrlDown;
+            bool altDown   = asyncAlt   || g_laltDown   || g_raltDown;
 
             if (kb->vkCode == 'S' && winDown && shiftDown && !ctrlDown && !altDown) {
                 SuppressStartMenuPopup();
@@ -193,7 +237,7 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
                 return 1;
             }
 
-            if (kb->vkCode == VK_SNAPSHOT) {
+            if (kb->vkCode == VK_SNAPSHOT && !winDown) {
                 g_swallowNextPrtScUp = true;
                 ULONGLONG now = GetTickCount64();
                 if (now - g_lastHookTriggerTick >= 350 && g_trayHwnd) {
@@ -224,7 +268,11 @@ LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
 void UpdateSystemHotkeyHook(TrayState& st) {
     ResetHookKeyStates();
     if (st.settings.hijackSystemHotkeys) {
-        SetWindowsPrintScreenSnipEnabled(false);
+        if (st.settings.origPrintScreenSnip < 0) {
+            st.settings.origPrintScreenSnip = QueryWindowsPrintScreenSnipValue();
+            SettingsStore::SaveSnip(st.settings);
+        }
+        ApplyWindowsPrintScreenSnipValue(0);
         if (!g_kbHook) {
             g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LowLevelKeyboardProc, st.hInst, 0);
         }
@@ -233,7 +281,7 @@ void UpdateSystemHotkeyHook(TrayState& st) {
             UnhookWindowsHookEx(g_kbHook);
             g_kbHook = nullptr;
         }
-        SetWindowsPrintScreenSnipEnabled(true);
+        RestoreWindowsPrintScreenSnip(st);
     }
 }
 
@@ -313,7 +361,7 @@ void ShowTrayMenu(TrayState& st) {
 
     AppendMenuW(menu, MF_STRING | (st.settings.hijackSystemHotkeys ? MF_CHECKED : 0), TC_OPT_HIJACK_SYS, L"接管系统截图键 (Win+Shift+S / Win+Shift+T / PrtSc)");
     AppendMenuW(menu, MF_STRING | (IsAutoRunEnabled() ? MF_CHECKED : 0), TC_OPT_AUTORUN, L"开机自启动托盘守护");
-    AppendMenuW(menu, MF_STRING | (st.settings.instantCopyOnRelease ? MF_CHECKED : 0), TC_OPT_INSTANT_COPY, L"画完选区/套索松手立即复制 (免点确认)");
+    AppendMenuW(menu, MF_STRING | (st.settings.instantCopyOnRelease ? MF_CHECKED : 0), TC_OPT_INSTANT_COPY, L"捕获后立即复制到剪贴板 (选区/套索/全屏免确认)");
     AppendMenuW(menu, MF_STRING | (st.settings.autoCopyOnCapture ? MF_CHECKED : 0), TC_OPT_AUTOCOPY, L"截图后自动复制到剪贴板");
     AppendMenuW(menu, MF_STRING | (st.settings.autoSaveOnCapture ? MF_CHECKED : 0), TC_OPT_AUTOSAVE, L"截图后同时自动保存");
     AppendMenuW(menu, MF_STRING | (st.settings.beautifyShadow ? MF_CHECKED : 0), TC_OPT_BEAUTIFY, L"导出启用圆角阴影美化");
@@ -433,6 +481,19 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
 
+    case WM_ENDSESSION:
+        if (wp != FALSE) {
+            if (g_kbHook) {
+                UnhookWindowsHookEx(g_kbHook);
+                g_kbHook = nullptr;
+            }
+            if (st) {
+                RestoreWindowsPrintScreenSnip(*st);
+                Shell_NotifyIconW(NIM_DELETE, &st->nid);
+            }
+        }
+        return 0;
+
     case WM_DESTROY:
         if (g_kbHook) {
             UnhookWindowsHookEx(g_kbHook);
@@ -440,6 +501,7 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         g_trayHwnd = nullptr;
         if (st) {
+            RestoreWindowsPrintScreenSnip(*st);
             KillTimer(hwnd, kTrimTimerId);
             UnregisterHotKey(hwnd, HK_REGION);
             UnregisterHotKey(hwnd, HK_FULLSCREEN);
@@ -488,7 +550,7 @@ int RunSnipTrayHost(HINSTANCE hInst, bool benchmarkMode) {
 
     AddTrayIcon(st);
     if (!benchmarkMode) {
-        RegisterAllHotkeys(st);
+        RegisterAllHotkeys(st, true);
         UpdateSystemHotkeyHook(st);
     }
     SetTimer(st.hwnd, kTrimTimerId, 30000, nullptr);

@@ -6,6 +6,7 @@
 #include "photos/FolderScanner.h"
 #include <unordered_map>
 #include <list>
+#include <atomic>
 #include <mutex>
 #include <thread>
 #include <condition_variable>
@@ -19,8 +20,9 @@ public:
     FilmstripBar();
     ~FilmstripBar();
 
-    void SetOwnerHwnd(HWND hwnd) noexcept { ownerHwnd_ = hwnd; }
+    void SetOwnerHwnd(HWND hwnd) noexcept { ownerHwnd_.store(hwnd); }
     void ResetForFolder();
+    void InvalidatePath(const std::wstring& path);
     void ReleaseGpuResources();
     void Shutdown();
     void EnsureVisible(int currentIndex, float stripWidth, float dpiScale);
@@ -40,6 +42,9 @@ public:
 private:
     struct ThumbEntry {
         PixelBuffer cpuPixels;
+        std::string svgUtf8;
+        int svgW = 0;
+        int svgH = 0;
         ComPtr<ID2D1Bitmap1> gpuBitmap;
         bool failed = false;
     };
@@ -48,7 +53,7 @@ private:
     void RequestThumb(const std::wstring& path);
     void EvictIfNeededLocked();
 
-    HWND ownerHwnd_ = nullptr;
+    std::atomic<HWND> ownerHwnd_{ nullptr };
     float scrollX_ = 0.0f;
 
     std::mutex mutex_;

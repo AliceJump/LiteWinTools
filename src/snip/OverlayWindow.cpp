@@ -11,6 +11,8 @@ namespace lite {
 namespace {
 constexpr wchar_t kOverlayClass[] = L"LiteSnip_OverlayWindow";
 constexpr UINT_PTR kToastTimer = 201;
+constexpr UINT WM_APP_COMMIT_TEXT = WM_APP + 41;
+constexpr UINT WM_APP_CANCEL_TEXT = WM_APP + 42;
 
 enum OvCmd {
     OV_MODE_RECT = 1,
@@ -44,18 +46,6 @@ enum OvCmd {
     OV_SAVEAS,
     OV_COPY_OK
 };
-
-ComPtr<ID2D1StrokeStyle> MakeLassoStrokeStyle(ID2D1Factory6* factory, bool dashed) {
-    ComPtr<ID2D1StrokeStyle> st;
-    if (!factory) return st;
-    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-        D2D1_LINE_JOIN_ROUND, 10.0f,
-        dashed ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID, 0.0f);
-    float dashes[] = { 3.0f, 3.0f };
-    factory->CreateStrokeStyle(props, dashed ? dashes : nullptr, dashed ? 2 : 0, st.ReleaseAndGetAddressOf());
-    return st;
-}
 } // namespace
 
 bool OverlayWindow::RunModal(HINSTANCE hInst, CaptureMode initialMode, OverlayResult& outResult) {
@@ -71,6 +61,7 @@ bool OverlayWindow::RunModal(HINSTANCE hInst, CaptureMode initialMode, OverlayRe
         DispatchMessageW(&msg);
     }
 
+    ov.CancelInlineText();
     outResult = std::move(ov.result_);
     if (ov.hwnd_ && IsWindow(ov.hwnd_)) {
         DestroyWindow(ov.hwnd_);
@@ -82,7 +73,9 @@ bool OverlayWindow::RunModal(HINSTANCE hInst, CaptureMode initialMode, OverlayRe
 }
 
 bool OverlayWindow::Init(HINSTANCE hInst, CaptureMode initialMode) {
-    mode_ = initialMode;
+    hInst_ = hInst;
+    const bool startFullscreen = (initialMode == CaptureMode::Fullscreen);
+    mode_ = startFullscreen ? CaptureMode::Rect : initialMode;
     instantCopyOnRelease_ = SettingsStore::LoadSnip().instantCopyOnRelease;
     if (!ScreenCapture::CaptureVirtualDesktop(desktopPixels_, virtualBounds_)) {
         return false;
@@ -129,12 +122,21 @@ bool OverlayWindow::Init(HINSTANCE hInst, CaptureMode initialMode) {
         return false;
     }
     desktopBitmap_ = d2d_.CreateBitmapFromPixels(desktopPixels_);
+    bitmapGen_ = d2d_.DeviceGeneration();
 
     POINT pt{};
     GetCursorPos(&pt);
     cursorPos_ = { static_cast<float>(pt.x - virtualBounds_.left), static_cast<float>(pt.y - virtualBounds_.top) };
-    UpdateHoveredWindow(cursorPos_);
+    if (startFullscreen) {
+        selection_ = { 0.0f, 0.0f, static_cast<float>(desktopPixels_.width), static_cast<float>(desktopPixels_.height) };
+        hasSelection_ = true;
+    } else {
+        UpdateHoveredWindow(cursorPos_);
+    }
     LayoutModeBar();
+    if (hasSelection_) {
+        LayoutActionBar();
+    }
 
     ShowWindow(hwnd_, SW_SHOW);
     SetForegroundWindow(hwnd_);
@@ -143,13 +145,57 @@ bool OverlayWindow::Init(HINSTANCE hInst, CaptureMode initialMode) {
     return true;
 }
 
+void OverlayWindow::EnsureDeviceResources() {
+    if (d2d_.IsValid() && bitmapGen_ != d2d_.DeviceGeneration()) {
+        desktopBitmap_ = d2d_.CreateBitmapFromPixels(desktopPixels_);
+        bitmapGen_ = d2d_.DeviceGeneration();
+    }
+}
+
+RectF OverlayWindow::GetMonitorClientRect(PointF clientPt) const {
+    POINT sp{
+        static_cast<LONG>(std::lround(clientPt.x)) + virtualBounds_.left,
+        static_cast<LONG>(std::lround(clientPt.y)) + virtualBounds_.top
+    };
+    HMONITOR mon = MonitorFromPoint(sp, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    if (mon && GetMonitorInfoW(mon, &mi)) {
+        return {
+            static_cast<float>(mi.rcMonitor.left - virtualBounds_.left),
+            static_cast<float>(mi.rcMonitor.top - virtualBounds_.top),
+            static_cast<float>(mi.rcMonitor.right - virtualBounds_.left),
+            static_cast<float>(mi.rcMonitor.bottom - virtualBounds_.top)
+        };
+    }
+    return { 0.0f, 0.0f, static_cast<float>(d2d_.Width()), static_cast<float>(d2d_.Height()) };
+}
+
+float OverlayWindow::GetMonitorDpi(PointF clientPt) const {
+    POINT sp{
+        static_cast<LONG>(std::lround(clientPt.x)) + virtualBounds_.left,
+        static_cast<LONG>(std::lround(clientPt.y)) + virtualBounds_.top
+    };
+    HMONITOR mon = MonitorFromPoint(sp, MONITOR_DEFAULTTONEAREST);
+    if (mon) {
+        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
+        if (!shcore) shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (shcore) {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
+            UINT dx = 96, dy = 96;
+            if (fn && SUCCEEDED(fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) {
+                return static_cast<float>(dx) / 96.0f;
+            }
+        }
+    }
+    return GetWindowDpiScale(hwnd_);
+}
+
 void OverlayWindow::LayoutModeBar() {
     modeButtons_.clear();
-    float dpi = GetWindowDpiScale(hwnd_);
-    // Position centered at top of primary monitor
-    float primW = static_cast<float>(GetSystemMetrics(SM_CXSCREEN));
-    float primOffX = static_cast<float>(-virtualBounds_.left);
-    float primOffY = static_cast<float>(-virtualBounds_.top);
+    // Position centered at top of the monitor where the cursor currently is
+    RectF monRc = GetMonitorClientRect(cursorPos_);
+    float dpi = GetMonitorDpi(cursorPos_);
 
     float btnSz = 34.0f * dpi;
     float gap = 4.0f * dpi;
@@ -157,8 +203,8 @@ void OverlayWindow::LayoutModeBar() {
     int count = 9;
     float barW = pad * 2 + count * btnSz + count * gap + 8.0f * dpi;
     float barH = btnSz + pad * 2;
-    float bx = primOffX + (primW - barW) * 0.5f;
-    float by = primOffY + 14.0f * dpi;
+    float bx = monRc.left + (monRc.Width() - barW) * 0.5f;
+    float by = monRc.top + 14.0f * dpi;
     modeBarRect_ = { bx, by, bx + barW, by + barH };
 
     float x = bx + pad;
@@ -172,10 +218,10 @@ void OverlayWindow::LayoutModeBar() {
     add(OV_MODE_WINDOW, IconId::WindowSelect, L"窗口选区 (单击捕获窗口)", mode_ == CaptureMode::Window);
     add(OV_MODE_LASSO, IconId::LassoSelect, L"自由形状套索截图", mode_ == CaptureMode::Lasso);
     add(OV_MODE_OCR, IconId::OcrText, L"OCR 框选提字 (Win+Shift+T / Alt+O)", mode_ == CaptureMode::Ocr);
-    add(OV_MODE_FULLSCREEN, IconId::Fullscreen, L"捕获全屏", false);
+    add(OV_MODE_FULLSCREEN, IconId::Fullscreen, L"捕获全屏 (按住Ctrl点击可停留标注)", false);
     add(OV_MODE_DELAY3, IconId::DelayClock, L"延时 3 秒后截图", false);
     add(OV_MODE_RECORD, IconId::RecordVideo, L"区域录屏 (H.264 MP4)", mode_ == CaptureMode::Record, true);
-    add(OV_TOGGLE_INSTANT_COPY, IconId::Copy, L"松手立即复制到剪贴板 (开启后画完即拷；按住Ctrl松手可停留标注)", instantCopyOnRelease_);
+    add(OV_TOGGLE_INSTANT_COPY, IconId::Copy, L"立即复制到剪贴板 (开启后选区/套索/全屏即拷；按住Ctrl可停留标注)", instantCopyOnRelease_);
 
     modeButtons_.push_back({ 0, IconId::None, L"", L"", { x, y, x + 8.0f * dpi, y + btnSz }, false, false, true });
     x += 8.0f * dpi + gap;
@@ -189,10 +235,10 @@ void OverlayWindow::LayoutActionBar() {
     styleBarRect_ = {};
     if (!hasSelection_) return;
 
-    float dpi = GetWindowDpiScale(hwnd_);
     RectF sel = selection_.Normalized();
-    float vw = static_cast<float>(d2d_.Width());
-    float vh = static_cast<float>(d2d_.Height());
+    PointF selCenter{ (sel.left + sel.right) * 0.5f, (sel.top + sel.bottom) * 0.5f };
+    RectF monRc = GetMonitorClientRect(selCenter);
+    float dpi = GetMonitorDpi(selCenter);
 
     float btnSz = 32.0f * dpi;
     float gap = 2.0f * dpi;
@@ -223,7 +269,7 @@ void OverlayWindow::LayoutActionBar() {
             { OV_UNDO, IconId::Undo, L"撤销 (Ctrl+Z)", false, annotations_.CanUndo(), false, false, false },
             { OV_REDO, IconId::Redo, L"重做 (Ctrl+Y)", false, annotations_.CanRedo(), false, false, false },
             { 0, IconId::None, L"", false, false, true, false, false },
-            { OV_OCR, IconId::OcrText, L"OCR 文字识别 (O)", ocrActive_, true, false, false, false },
+            { OV_OCR, IconId::OcrText, L"OCR 文字识别 (O)", false, true, false, false, false },
             { OV_PIN, IconId::PinScreen, L"贴图置顶到桌面 (T)", false, true, false, false, false },
             { OV_EDIT, IconId::EditMode, L"在完整编辑器中打开", false, true, false, false, false },
             { OV_RECORD_SEL, IconId::RecordVideo, L"录制选区视频 (MP4)", false, true, false, false, false },
@@ -239,13 +285,13 @@ void OverlayWindow::LayoutActionBar() {
     totalW -= gap;
     float barH = btnSz + pad * 2;
 
-    float bx = Clamp(sel.right - totalW, 8.0f * dpi, std::max(8.0f * dpi, vw - totalW - 8.0f * dpi));
+    float bx = Clamp(sel.right - totalW, monRc.left + 8.0f * dpi, std::max(monRc.left + 8.0f * dpi, monRc.right - totalW - 8.0f * dpi));
     float by = sel.bottom + 8.0f * dpi;
-    if (by + barH + 44.0f * dpi > vh) {
+    if (by + barH + 44.0f * dpi > monRc.bottom) {
         by = sel.top - barH - 8.0f * dpi;
-        if (by < 8.0f * dpi) by = sel.bottom - barH - 8.0f * dpi;
+        if (by < monRc.top + 8.0f * dpi) by = sel.bottom - barH - 8.0f * dpi;
     }
-    by = Clamp(by, 8.0f * dpi, std::max(8.0f * dpi, vh - barH - 8.0f * dpi));
+    by = Clamp(by, monRc.top + 8.0f * dpi, std::max(monRc.top + 8.0f * dpi, monRc.bottom - barH - 8.0f * dpi));
     actionBarRect_ = { bx, by, bx + totalW, by + barH };
 
     float x = bx + pad;
@@ -262,7 +308,7 @@ void OverlayWindow::LayoutActionBar() {
         float swSz = 24.0f * dpi;
         float swW = pad * 2 + static_cast<float>(paletteColors_.size()) * (swSz + 4.0f * dpi);
         float swH = swSz + pad * 2;
-        float sy = (by + barH + swH + 6.0f * dpi <= vh) ? (by + barH + 6.0f * dpi) : (by - swH - 6.0f * dpi);
+        float sy = (by + barH + swH + 6.0f * dpi <= monRc.bottom) ? (by + barH + 6.0f * dpi) : (by - swH - 6.0f * dpi);
         styleBarRect_ = { bx, sy, bx + swW, sy + swH };
         float cx = bx + pad;
         for (size_t i = 0; i < paletteColors_.size(); ++i) {
@@ -335,12 +381,13 @@ void OverlayWindow::DrawMagnifier(const ThemePalette& pal, float dpi) {
     float boxW = gridSz;
     float boxH = gridSz + infoH;
 
-    float vw = static_cast<float>(d2d_.Width());
-    float vh = static_cast<float>(d2d_.Height());
+    RectF monRc = GetMonitorClientRect(cursorPos_);
     float bx = cursorPos_.x + 22.0f * dpi;
     float by = cursorPos_.y + 22.0f * dpi;
-    if (bx + boxW > vw - 8.0f) bx = cursorPos_.x - boxW - 22.0f * dpi;
-    if (by + boxH > vh - 8.0f) by = cursorPos_.y - boxH - 22.0f * dpi;
+    if (bx + boxW > monRc.right - 8.0f) bx = cursorPos_.x - boxW - 22.0f * dpi;
+    if (by + boxH > monRc.bottom - 8.0f) by = cursorPos_.y - boxH - 22.0f * dpi;
+    bx = Clamp(bx, monRc.left + 8.0f, std::max(monRc.left + 8.0f, monRc.right - boxW - 8.0f));
+    by = Clamp(by, monRc.top + 8.0f, std::max(monRc.top + 8.0f, monRc.bottom - boxH - 8.0f));
 
     RectF card{ bx, by, bx + boxW, by + boxH };
     ui::DrawCard(d2d_, card, 8.0f * dpi, pal, true);
@@ -385,12 +432,13 @@ void OverlayWindow::DrawMagnifier(const ThemePalette& pal, float dpi) {
 }
 
 void OverlayWindow::Render() {
+    EnsureDeviceResources();
     if (!d2d_.BeginDraw()) return;
     auto* dc = d2d_.DC();
     auto pal = GetThemePalette(IsSystemDarkMode());
     float vw = static_cast<float>(d2d_.Width());
     float vh = static_cast<float>(d2d_.Height());
-    float dpi = GetWindowDpiScale(hwnd_);
+    float dpi = GetMonitorDpi(cursorPos_);
 
     // 1. Frozen desktop background
     if (desktopBitmap_) {
@@ -420,33 +468,11 @@ void OverlayWindow::Render() {
                     dc->DrawBitmap(desktopBitmap_.Get(), D2D1::RectF(0, 0, vw, vh), 1.0f, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
 
                     if (hasSelection_) {
-                        RectF sel = selection_.Normalized();
                         for (const auto& it : annotations_.Items()) {
                             AnnotationStore::RenderItem(d2d_, it, desktopPixels_, desktopBitmap_.Get(), false);
                         }
                         if (drawingAnno_) {
                             AnnotationStore::RenderItem(d2d_, draftAnno_, desktopPixels_, desktopBitmap_.Get(), false);
-                        }
-                        if (textActive_) {
-                            AnnotationItem tmp{};
-                            tmp.type = AnnotationTool::Text;
-                            tmp.p0 = textPos_;
-                            tmp.color = activeColor_;
-                            tmp.fontSize = 20.0f;
-                            tmp.text = textBuf_ + L"|";
-                            AnnotationStore::RenderItem(d2d_, tmp, desktopPixels_, desktopBitmap_.Get(), true);
-                        }
-                        if (ocrActive_ && ocrResult_.success) {
-                            for (const auto& ln : ocrResult_.lines) {
-                                for (const auto& wd : ln.words) {
-                                    RectF wb{
-                                        sel.left + wd.bounds.left, sel.top + wd.bounds.top,
-                                        sel.left + wd.bounds.right, sel.top + wd.bounds.bottom
-                                    };
-                                    dc->FillRectangle(ToD2D(wb), d2d_.SolidBrush(ColorF::FromHex(0x4CC2FF, 0.25f)));
-                                    dc->DrawRectangle(ToD2D(wb), d2d_.SolidBrush(ColorF::FromHex(0x4CC2FF, 0.9f)), 1.0f);
-                                }
-                            }
                         }
                     }
                     dc->PopLayer();
@@ -478,7 +504,7 @@ void OverlayWindow::Render() {
 
         // Dual-contrast lasso contour + dashed closing guide while tracing
         if (lassoPoints_.size() >= 2) {
-            auto solidStyle = MakeLassoStrokeStyle(d2d_.D2DFactory(), false);
+            auto* solidStyle = d2d_.RoundSolidStroke();
             ComPtr<ID2D1PathGeometry> pg;
             ComPtr<ID2D1GeometrySink> sink;
             if (SUCCEEDED(d2d_.D2DFactory()->CreatePathGeometry(pg.ReleaseAndGetAddressOf())) &&
@@ -487,14 +513,14 @@ void OverlayWindow::Render() {
                 for (size_t i = 1; i < lassoPoints_.size(); ++i) sink->AddLine(ToD2D(lassoPoints_[i]));
                 sink->EndFigure(hasSelection_ ? D2D1_FIGURE_END_CLOSED : D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), d2d_.SolidBrush(ColorF{ 0, 0, 0, 0.38f }), 2.2f, solidStyle.Get());
-                dc->DrawGeometry(pg.Get(), d2d_.SolidBrush(pal.accent), 1.35f, solidStyle.Get());
+                dc->DrawGeometry(pg.Get(), d2d_.SolidBrush(ColorF{ 0, 0, 0, 0.38f }), 2.2f, solidStyle);
+                dc->DrawGeometry(pg.Get(), d2d_.SolidBrush(pal.accent), 1.35f, solidStyle);
             }
 
             if (drawingLasso_) {
-                auto dashStyle = MakeLassoStrokeStyle(d2d_.D2DFactory(), true);
+                auto* dashStyle = d2d_.LassoDashedStroke();
                 dc->DrawLine(ToD2D(lassoPoints_.back()), ToD2D(lassoPoints_[0]),
-                    d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF, 0.72f)), 1.15f, dashStyle.Get());
+                    d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF, 0.72f)), 1.15f, dashStyle);
                 float r = 2.8f * dpi;
                 dc->FillEllipse(D2D1::Ellipse(ToD2D(lassoPoints_[0]), r, r), d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF)));
                 dc->DrawEllipse(D2D1::Ellipse(ToD2D(lassoPoints_[0]), r, r), d2d_.SolidBrush(pal.accent), 1.2f);
@@ -516,27 +542,6 @@ void OverlayWindow::Render() {
                 }
                 if (drawingAnno_) {
                     AnnotationStore::RenderItem(d2d_, draftAnno_, desktopPixels_, desktopBitmap_.Get(), false);
-                }
-                if (textActive_) {
-                    AnnotationItem tmp{};
-                    tmp.type = AnnotationTool::Text;
-                    tmp.p0 = textPos_;
-                    tmp.color = activeColor_;
-                    tmp.fontSize = 20.0f;
-                    tmp.text = textBuf_ + L"|";
-                    AnnotationStore::RenderItem(d2d_, tmp, desktopPixels_, desktopBitmap_.Get(), true);
-                }
-                if (ocrActive_ && ocrResult_.success) {
-                    for (const auto& ln : ocrResult_.lines) {
-                        for (const auto& wd : ln.words) {
-                            RectF wb{
-                                activeRect.left + wd.bounds.left, activeRect.top + wd.bounds.top,
-                                activeRect.left + wd.bounds.right, activeRect.top + wd.bounds.bottom
-                            };
-                            dc->FillRectangle(ToD2D(wb), d2d_.SolidBrush(ColorF::FromHex(0x4CC2FF, 0.25f)));
-                            dc->DrawRectangle(ToD2D(wb), d2d_.SolidBrush(ColorF::FromHex(0x4CC2FF, 0.9f)), 1.0f);
-                        }
-                    }
                 }
                 dc->PopAxisAlignedClip();
             }
@@ -606,25 +611,97 @@ void OverlayWindow::Render() {
     }
 
     if (toast_.Active()) {
-        ui::DrawToast(d2d_, toast_, { 0, 0, vw, vh }, pal, dpi);
+        ui::DrawToast(d2d_, toast_, GetMonitorClientRect(cursorPos_), pal, dpi);
     }
 
-    d2d_.EndDraw(true);
+    if (!d2d_.EndDraw(true)) {
+        desktopBitmap_.Reset();
+        EnsureDeviceResources();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+LRESULT CALLBACK OverlayWindow::TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* self = reinterpret_cast<OverlayWindow*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (msg == WM_KEYDOWN) {
+        bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        if (wp == VK_RETURN && !shift && self && self->hwnd_) {
+            PostMessageW(self->hwnd_, WM_APP_COMMIT_TEXT, 0, 0);
+            return 0;
+        }
+        if (wp == VK_ESCAPE && self && self->hwnd_) {
+            PostMessageW(self->hwnd_, WM_APP_CANCEL_TEXT, 0, 0);
+            return 0;
+        }
+    }
+    return CallWindowProcW(self ? self->origTextEditProc_ : DefWindowProcW, hwnd, msg, wp, lp);
+}
+
+void OverlayWindow::BeginInlineText(PointF pos) {
+    CommitInlineText();
+    textPos_ = pos;
+    float fontSize = 20.0f;
+    textEditFont_ = CreateFontW(-static_cast<int>(std::lround(fontSize)), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    float lum = 0.299f * activeColor_.r + 0.587f * activeColor_.g + 0.114f * activeColor_.b;
+    textEditBg_ = CreateSolidBrush(lum > 0.45f ? RGB(24, 26, 32) : RGB(250, 250, 252));
+
+    int ex = static_cast<int>(std::lround(pos.x)) - 4;
+    int ey = static_cast<int>(std::lround(pos.y)) - 3;
+    int ew = 260;
+    int eh = 34;
+    textEditHwnd_ = CreateWindowExW(
+        0, L"EDIT", L"",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+        ex, ey, ew, eh, hwnd_, nullptr, hInst_, nullptr);
+    if (textEditHwnd_) {
+        SendMessageW(textEditHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(textEditFont_), TRUE);
+        SetWindowLongPtrW(textEditHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        origTextEditProc_ = reinterpret_cast<WNDPROC>(
+            SetWindowLongPtrW(textEditHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(TextEditSubclassProc)));
+        SetFocus(textEditHwnd_);
+    }
+}
+
+void OverlayWindow::CancelInlineText() {
+    if (textEditHwnd_) {
+        if (origTextEditProc_) {
+            SetWindowLongPtrW(textEditHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origTextEditProc_));
+            origTextEditProc_ = nullptr;
+        }
+        DestroyWindow(textEditHwnd_);
+        textEditHwnd_ = nullptr;
+        if (hwnd_ && IsWindow(hwnd_)) SetFocus(hwnd_);
+    }
+    if (textEditFont_) { DeleteObject(textEditFont_); textEditFont_ = nullptr; }
+    if (textEditBg_) { DeleteObject(textEditBg_); textEditBg_ = nullptr; }
 }
 
 void OverlayWindow::CommitInlineText() {
-    if (!textActive_) return;
-    if (!textBuf_.empty()) {
+    if (!textEditHwnd_) return;
+    int len = GetWindowTextLengthW(textEditHwnd_);
+    std::wstring text;
+    if (len > 0) {
+        text.resize(static_cast<size_t>(len) + 1);
+        GetWindowTextW(textEditHwnd_, text.data(), len + 1);
+        text.resize(static_cast<size_t>(len));
+    }
+    CancelInlineText();
+    while (!text.empty() && (text.back() == L'\r' || text.back() == L'\n')) text.pop_back();
+    if (!text.empty()) {
         AnnotationItem it{};
         it.type = AnnotationTool::Text;
         it.p0 = textPos_;
         it.color = activeColor_;
         it.fontSize = 20.0f;
-        it.text = textBuf_;
+        it.text = std::move(text);
+        PointF sz = d2d_.MeasureText(it.text, it.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1600.0f);
+        it.measuredW = sz.x;
+        it.measuredH = sz.y;
         annotations_.Add(std::move(it));
+        LayoutActionBar();
     }
-    textActive_ = false;
-    textBuf_.clear();
 }
 
 bool OverlayWindow::BakeSelected(PixelBuffer& out, bool applyBeautify) {
@@ -652,16 +729,19 @@ void OverlayWindow::ExecuteAction(int cmd) {
     case OV_MODE_OCR: mode_ = CaptureMode::Ocr; hasSelection_ = false; lassoPoints_.clear(); activeTool_ = AnnotationTool::None; LayoutModeBar(); LayoutActionBar(); break;
     case OV_MODE_RECORD: mode_ = CaptureMode::Record; activeTool_ = AnnotationTool::None; LayoutModeBar(); LayoutActionBar(); break;
     case OV_MODE_FULLSCREEN: {
+        mode_ = CaptureMode::Rect;
+        lassoPoints_.clear();
+        annotations_.Clear();
+        activeTool_ = AnnotationTool::None;
         selection_ = { 0, 0, static_cast<float>(desktopPixels_.width), static_cast<float>(desktopPixels_.height) };
         hasSelection_ = true;
-        PixelBuffer baked;
-        if (BakeSelected(baked, settings.beautifyShadow)) {
-            if (settings.autoCopyOnCapture) ClipboardUtil::CopyImage(baked, hwnd_);
-            result_.image = std::move(baked);
-            result_.screenRect = virtualBounds_;
-            Finish(OverlayResult::Action::OpenEditor);
+        bool holdCtrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        if (instantCopyOnRelease_ && !holdCtrl) {
+            ExecuteAction(OV_COPY_OK);
             return;
         }
+        LayoutModeBar();
+        LayoutActionBar();
         break;
     }
     case OV_MODE_DELAY3:
@@ -749,7 +829,9 @@ void OverlayWindow::ExecuteAction(int cmd) {
         PixelBuffer baked;
         if (BakeSelected(baked, settings.beautifyShadow)) {
             CreateDirectoryW(settings.saveDir.c_str(), nullptr);
-            std::wstring path = settings.saveDir + L"\\LiteSnip_" + FormatCurrentTimestampForFilename() + L"." + settings.defaultFormat;
+            std::wstring fmtExt = settings.defaultFormat;
+            if (_wcsicmp(fmtExt.c_str(), L"webp") == 0 && !ImageCodec::IsWebpEncodeSupported()) fmtExt = L"png";
+            std::wstring path = MakeUniqueFilePath(settings.saveDir, L"LiteSnip", fmtExt);
             ImageCodec::SaveImageFile(baked, path, ImageSaveFormat::Auto, settings.jpegQuality);
             if (settings.autoCopyOnCapture) ClipboardUtil::CopyImage(baked, hwnd_);
             Finish(OverlayResult::Action::CopiedOrSaved);
@@ -762,19 +844,27 @@ void OverlayWindow::ExecuteAction(int cmd) {
         PixelBuffer baked;
         if (BakeSelected(baked, settings.beautifyShadow)) {
             ShowWindow(hwnd_, SW_HIDE);
-            wchar_t fileBuf[MAX_PATH]{};
+            std::wstring fileBuf(4096, L'\0');
             auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
-            wcsncpy_s(fileBuf, defName.c_str(), _TRUNCATE);
+            wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
+            bool hasWebp = ImageCodec::IsWebpEncodeSupported();
             OPENFILENAMEW ofn{};
             ofn.lStructSize = sizeof(ofn);
-            ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0";
-            ofn.lpstrFile = fileBuf;
-            ofn.nMaxFile = MAX_PATH;
+            ofn.lpstrFilter = hasWebp
+                ? L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0"
+                : L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0";
+            ofn.lpstrFile = fileBuf.data();
+            ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
             ofn.lpstrInitialDir = settings.saveDir.c_str();
-            ofn.lpstrDefExt = L"png";
+            ofn.lpstrDefExt = nullptr;
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
             if (GetSaveFileNameW(&ofn)) {
-                ImageCodec::SaveImageFile(baked, fileBuf, ImageSaveFormat::Auto, settings.jpegQuality);
+                static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp" };
+                static const wchar_t* kExtsNoWebp[] = { L"png", L"jpg", L"bmp" };
+                size_t maxF = hasWebp ? 4 : 3;
+                size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= maxF) ? (ofn.nFilterIndex - 1) : 0;
+                std::wstring dst = EnsureFileExtension(fileBuf.c_str(), hasWebp ? kExtsWebp[fi] : kExtsNoWebp[fi]);
+                ImageCodec::SaveImageFile(baked, dst, ImageSaveFormat::Auto, settings.jpegQuality);
                 Finish(OverlayResult::Action::CopiedOrSaved);
                 return;
             } else {
@@ -791,7 +881,9 @@ void OverlayWindow::ExecuteAction(int cmd) {
             ClipboardUtil::CopyImage(baked, hwnd_);
             if (settings.autoSaveOnCapture) {
                 CreateDirectoryW(settings.saveDir.c_str(), nullptr);
-                std::wstring path = settings.saveDir + L"\\LiteSnip_" + FormatCurrentTimestampForFilename() + L"." + settings.defaultFormat;
+                std::wstring fmtExt = settings.defaultFormat;
+                if (_wcsicmp(fmtExt.c_str(), L"webp") == 0 && !ImageCodec::IsWebpEncodeSupported()) fmtExt = L"png";
+                std::wstring path = MakeUniqueFilePath(settings.saveDir, L"LiteSnip", fmtExt);
                 ImageCodec::SaveImageFile(baked, path, ImageSaveFormat::Auto, settings.jpegQuality);
             }
             Finish(OverlayResult::Action::CopiedOrSaved);
@@ -915,13 +1007,16 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         for (int i = 0; i < static_cast<int>(actionButtons_.size()); ++i) {
             if (!actionButtons_[i].isSeparator && actionButtons_[i].rect.Contains(mx, my)) { ha = i; break; }
         }
+        bool hoverChanged = (hm != hoveredModeBtn_ || ha != hoveredActionBtn_);
         hoveredModeBtn_ = hm;
         hoveredActionBtn_ = ha;
 
         if (!hasSelection_) {
             UpdateHoveredWindow(cursorPos_);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        } else if (hoverChanged) {
+            InvalidateRect(hwnd_, nullptr, FALSE);
         }
-        Render();
         return 0;
     }
 
@@ -965,30 +1060,11 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
-        // Click OCR word inside selection to copy single word
-        if (hasSelection_ && ocrActive_ && ocrResult_.success) {
-            RectF sel = selection_.Normalized();
-            for (const auto& ln : ocrResult_.lines) {
-                for (const auto& wd : ln.words) {
-                    RectF wb{ sel.left + wd.bounds.left, sel.top + wd.bounds.top, sel.left + wd.bounds.right, sel.top + wd.bounds.bottom };
-                    if (wb.Contains(mx, my)) {
-                        ClipboardUtil::CopyText(wd.text, hwnd_);
-                        toast_.Show(L"已复制: " + wd.text, 1600);
-                        SetTimer(hwnd_, kToastTimer, 1700, nullptr);
-                        Render();
-                        return 0;
-                    }
-                }
-            }
-        }
-
         // Inline annotations inside selection
         if (hasSelection_ && activeTool_ != AnnotationTool::None && selection_.Normalized().Contains(mx, my)) {
             CommitInlineText();
             if (activeTool_ == AnnotationTool::Text) {
-                textActive_ = true;
-                textPos_ = { mx, my };
-                textBuf_.clear();
+                BeginInlineText({ mx, my });
                 Render();
                 return 0;
             }
@@ -1051,9 +1127,9 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         // Start a brand-new selection
+        CommitInlineText();
         hasSelection_ = false;
         annotations_.Clear();
-        ocrActive_ = false;
         activeTool_ = AnnotationTool::None;
         LayoutActionBar();
         if (mode_ == CaptureMode::Lasso) {
@@ -1185,10 +1261,10 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     }
 
     case WM_RBUTTONUP: {
+        CancelInlineText();
         if (hasSelection_) {
             hasSelection_ = false;
             annotations_.Clear();
-            ocrActive_ = false;
             activeTool_ = AnnotationTool::None;
             lassoPoints_.clear();
             LayoutActionBar();
@@ -1200,28 +1276,49 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
 
-    case WM_CHAR: {
-        if (textActive_) {
-            wchar_t ch = static_cast<wchar_t>(wp);
-            if (ch == L'\b') { if (!textBuf_.empty()) textBuf_.pop_back(); }
-            else if (ch == L'\r') { CommitInlineText(); LayoutActionBar(); }
-            else if (ch == 27) { textActive_ = false; textBuf_.clear(); }
-            else if (ch >= 32) { textBuf_.push_back(ch); }
-            Render();
-            return 0;
+    case WM_APP_COMMIT_TEXT:
+        CommitInlineText();
+        Render();
+        return 0;
+
+    case WM_APP_CANCEL_TEXT:
+        CancelInlineText();
+        Render();
+        return 0;
+
+    case WM_CTLCOLOREDIT:
+        if (reinterpret_cast<HWND>(lp) == textEditHwnd_ && textEditBg_) {
+            HDC hdc = reinterpret_cast<HDC>(wp);
+            float lum = 0.299f * activeColor_.r + 0.587f * activeColor_.g + 0.114f * activeColor_.b;
+            SetTextColor(hdc, RGB(
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.r * 255.0f)), 0, 255)),
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.g * 255.0f)), 0, 255)),
+                static_cast<BYTE>(Clamp(static_cast<int>(std::lround(activeColor_.b * 255.0f)), 0, 255))));
+            SetBkColor(hdc, lum > 0.45f ? RGB(24, 26, 32) : RGB(250, 250, 252));
+            return reinterpret_cast<LRESULT>(textEditBg_);
         }
         break;
-    }
+
+    case WM_CAPTURECHANGED:
+        draggingSelection_ = false;
+        movingSelection_ = false;
+        drawingLasso_ = false;
+        drawingAnno_ = false;
+        activeHandle_ = -1;
+        pressedBtn_ = -1;
+        return 0;
+
+    case WM_SETTINGCHANGE:
+        RefreshThemeCache();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
 
     case WM_KEYDOWN: {
-        if (textActive_) {
-            if (wp == VK_ESCAPE) { textActive_ = false; textBuf_.clear(); Render(); }
-            return 0;
-        }
         bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
         bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
 
         if (wp == VK_ESCAPE) {
+            if (textEditHwnd_) { CancelInlineText(); Render(); return 0; }
             Finish(OverlayResult::Action::Cancelled);
             return 0;
         }
@@ -1229,12 +1326,13 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             ExecuteAction(mode_ == CaptureMode::Record ? OV_RECORD_SEL : OV_COPY_OK);
             return 0;
         }
-        // Color picker copy shortcut ('C' before selection or Shift+C)
-        if (wp == 'C' && (!hasSelection_ || !ctrl)) {
-            if (ctrl && hasSelection_) {
-                ExecuteAction(OV_COPY_OK);
-                return 0;
-            }
+        // Ctrl+C copies selection directly
+        if (ctrl && wp == 'C' && hasSelection_) {
+            ExecuteAction(OV_COPY_OK);
+            return 0;
+        }
+        // Color picker copy shortcut ('C' or Shift+C)
+        if (wp == 'C' && !ctrl) {
             if (desktopPixels_.Valid()) {
                 int px = Clamp(static_cast<int>(cursorPos_.x), 0, desktopPixels_.width - 1);
                 int py = Clamp(static_cast<int>(cursorPos_.y), 0, desktopPixels_.height - 1);
@@ -1255,15 +1353,28 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == 'O' && hasSelection_) { ExecuteAction(OV_OCR); return 0; }
         if (wp == 'T' && hasSelection_) { ExecuteAction(OV_PIN); return 0; }
 
-        // 1px precision arrow nudge
+        // 1px precision arrow nudge (clamped to canvas; moves lasso polygon too!)
         if (hasSelection_ && (wp == VK_LEFT || wp == VK_RIGHT || wp == VK_UP || wp == VK_DOWN)) {
             float d = (wp == VK_LEFT || wp == VK_UP) ? -1.0f : 1.0f;
-            if (shift) {
-                if (wp == VK_LEFT || wp == VK_RIGHT) selection_.right = Clamp(selection_.right + d, selection_.left + 4.0f, static_cast<float>(d2d_.Width()));
-                else selection_.bottom = Clamp(selection_.bottom + d, selection_.top + 4.0f, static_cast<float>(d2d_.Height()));
+            float vw = static_cast<float>(d2d_.Width());
+            float vh = static_cast<float>(d2d_.Height());
+            if (shift && mode_ != CaptureMode::Lasso) {
+                if (wp == VK_LEFT || wp == VK_RIGHT) selection_.right = Clamp(selection_.right + d, selection_.left + 4.0f, vw);
+                else selection_.bottom = Clamp(selection_.bottom + d, selection_.top + 4.0f, vh);
             } else {
-                if (wp == VK_LEFT || wp == VK_RIGHT) { selection_.left += d; selection_.right += d; }
-                else { selection_.top += d; selection_.bottom += d; }
+                RectF s = selection_.Normalized();
+                float sw = s.Width(), sh = s.Height();
+                float nl = (wp == VK_LEFT || wp == VK_RIGHT) ? Clamp(s.left + d, 0.0f, std::max(0.0f, vw - sw)) : s.left;
+                float nt = (wp == VK_UP || wp == VK_DOWN) ? Clamp(s.top + d, 0.0f, std::max(0.0f, vh - sh)) : s.top;
+                float actualDx = nl - s.left;
+                float actualDy = nt - s.top;
+                selection_ = { nl, nt, nl + sw, nt + sh };
+                if (mode_ == CaptureMode::Lasso) {
+                    for (auto& pt : lassoPoints_) {
+                        pt.x += actualDx;
+                        pt.y += actualDy;
+                    }
+                }
             }
             LayoutActionBar();
             Render();
@@ -1275,7 +1386,7 @@ LRESULT OverlayWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_TIMER:
         if (wp == kToastTimer) {
             KillTimer(hwnd_, kToastTimer);
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
         }
         return 0;
     }

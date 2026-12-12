@@ -43,7 +43,11 @@ struct OrtRuntime {
     }
 
     bool Load(const std::wstring& dllPath, std::wstring& err) {
-        dll = LoadLibraryW(dllPath.c_str());
+        dll = LoadLibraryExW(dllPath.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!dll) {
+            dll = LoadLibraryW(dllPath.c_str());
+        }
         if (!dll) {
             err = L"无法加载 onnxruntime.dll (" + dllPath + L")";
             return false;
@@ -183,7 +187,9 @@ bool LoadDictionary(const std::wstring& path, std::vector<std::wstring>& dict) {
         }
         start = end + 1;
     }
-    dict.push_back(L" "); // space character at end (PaddleOCR use_space_char=true)
+    if (dict.empty() || dict.back() != L" ") {
+        dict.push_back(L" "); // space character at end (PaddleOCR use_space_char=true)
+    }
     return dict.size() > 10;
 }
 
@@ -260,7 +266,8 @@ std::vector<TextBox> ExtractDetBoxes(const float* probMap, int mw, int mh,
         }
     }
 
-    if (boxes.empty()) {
+    // Only fall back to whole-image recognition for compact single-line crops (avoid hallucinating text on blank photos)
+    if (boxes.empty() && origH <= 180) {
         boxes.push_back({ 0, 0, origW, origH, {} });
     }
 
@@ -407,23 +414,36 @@ OcrResult OcrOnnx::Recognize(const PixelBuffer& img, const std::wstring& configu
         return res;
     }
 
-    // 1. Prepare opaque straight BGR image
+    // 1. Prepare opaque straight BGR image with edge-replicated 16px border (works cleanly on dark-mode screenshots too!)
     std::vector<uint8_t> origBgr;
     ConvertToOpaqueBgr(img, origBgr);
 
     constexpr int kPad = 16;
     int pw = img.width + kPad * 2;
     int ph = img.height + kPad * 2;
-    std::vector<uint8_t> padBgr(static_cast<size_t>(pw) * ph * 3, 255);
-    for (int y = 0; y < img.height; ++y) {
-        std::memcpy(padBgr.data() + (static_cast<size_t>(y + kPad) * pw + kPad) * 3,
-                    origBgr.data() + static_cast<size_t>(y) * img.width * 3,
-                    static_cast<size_t>(img.width) * 3);
+    std::vector<uint8_t> padBgr(static_cast<size_t>(pw) * ph * 3);
+    for (int y = 0; y < ph; ++y) {
+        int sy = Clamp(y - kPad, 0, img.height - 1);
+        const uint8_t* srcRow = origBgr.data() + static_cast<size_t>(sy) * img.width * 3;
+        uint8_t* dstRow = padBgr.data() + static_cast<size_t>(y) * pw * 3;
+        for (int x = 0; x < kPad; ++x) {
+            dstRow[x * 3 + 0] = srcRow[0];
+            dstRow[x * 3 + 1] = srcRow[1];
+            dstRow[x * 3 + 2] = srcRow[2];
+        }
+        std::memcpy(dstRow + static_cast<size_t>(kPad) * 3, srcRow, static_cast<size_t>(img.width) * 3);
+        const uint8_t* rightPx = srcRow + static_cast<size_t>(img.width - 1) * 3;
+        for (int x = 0; x < kPad; ++x) {
+            uint8_t* d = dstRow + static_cast<size_t>(kPad + img.width + x) * 3;
+            d[0] = rightPx[0];
+            d[1] = rightPx[1];
+            d[2] = rightPx[2];
+        }
     }
 
-    // 2. DET stage
+    // 2. DET stage (allow up to 1280px longest side for sharp 1080p/4K UI text detection)
     int maxSide = std::max(pw, ph);
-    float detScale = (maxSide > 960) ? (960.0f / static_cast<float>(maxSide)) : 1.0f;
+    float detScale = (maxSide > 1280) ? (1280.0f / static_cast<float>(maxSide)) : 1.0f;
     int resizeW = std::max(32, static_cast<int>(std::lround((pw * detScale) / 32.0f)) * 32);
     int resizeH = std::max(32, static_cast<int>(std::lround((ph * detScale) / 32.0f)) * 32);
 

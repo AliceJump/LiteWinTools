@@ -1,4 +1,5 @@
 #include "core/Common.h"
+#include "core/Version.h"
 #include "core/MemoryGuard.h"
 #include "core/Win11Theme.h"
 #include "core/ImageCodec.h"
@@ -59,6 +60,65 @@ bool WriteSamplePpm(const std::wstring& path, int w, int h) {
     return ofs.good();
 }
 
+bool WriteSamplePbm(const std::wstring& path, int w, int h) {
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    ofs << "P4\r\n" << w << " " << h << "\r\n";
+    int rowBytes = (w + 7) / 8;
+    std::vector<uint8_t> row(static_cast<size_t>(rowBytes), 0);
+    for (int y = 0; y < h; ++y) {
+        std::fill(row.begin(), row.end(), static_cast<uint8_t>(0));
+        for (int x = 0; x < w; ++x) {
+            if (((x / 8) + (y / 8)) % 2 == 0) row[x >> 3] |= static_cast<uint8_t>(1u << (7 - (x & 7)));
+        }
+        ofs.write(reinterpret_cast<char*>(row.data()), rowBytes);
+    }
+    return ofs.good();
+}
+
+bool WriteSamplePpm16CrLf(const std::wstring& path, int w, int h) {
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    ofs << "P6\r\n" << w << " " << h << "\r\n65535\r\n";
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint16_t r = static_cast<uint16_t>((x * 65535) / std::max(1, w - 1));
+            uint16_t g = static_cast<uint16_t>((y * 65535) / std::max(1, h - 1));
+            uint16_t b = 32768;
+            uint8_t bytes[6] = {
+                static_cast<uint8_t>(r >> 8), static_cast<uint8_t>(r & 0xFF),
+                static_cast<uint8_t>(g >> 8), static_cast<uint8_t>(g & 0xFF),
+                static_cast<uint8_t>(b >> 8), static_cast<uint8_t>(b & 0xFF)
+            };
+            ofs.write(reinterpret_cast<char*>(bytes), 6);
+        }
+    }
+    return ofs.good();
+}
+
+bool WriteSampleTgaZeroAlpha(const std::wstring& path, int w, int h) {
+    std::ofstream ofs(path, std::ios::binary);
+    if (!ofs) return false;
+    uint8_t hdr[18]{};
+    hdr[2] = 2;
+    hdr[12] = static_cast<uint8_t>(w & 0xFF);
+    hdr[13] = static_cast<uint8_t>((w >> 8) & 0xFF);
+    hdr[14] = static_cast<uint8_t>(h & 0xFF);
+    hdr[15] = static_cast<uint8_t>((h >> 8) & 0xFF);
+    hdr[16] = 32;
+    hdr[17] = 0x20; // top-down, 0 alpha bits
+    ofs.write(reinterpret_cast<char*>(hdr), 18);
+    std::vector<uint8_t> px(static_cast<size_t>(w) * h * 4, 0);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            size_t i = (static_cast<size_t>(y) * w + x) * 4;
+            px[i + 0] = 60; px[i + 1] = 160; px[i + 2] = 240; px[i + 3] = 0;
+        }
+    }
+    ofs.write(reinterpret_cast<char*>(px.data()), static_cast<std::streamsize>(px.size()));
+    return ofs.good();
+}
+
 bool WriteSampleSvg(const std::wstring& path) {
     std::ofstream ofs(path, std::ios::binary);
     if (!ofs) return false;
@@ -104,7 +164,10 @@ int RunSelfTest(const std::wstring& outDir) {
     std::wstring pBmp = outDir + L"\\sample_1080p.bmp";
     std::wstring pTif = outDir + L"\\sample_1080p.tiff";
     std::wstring pTga = outDir + L"\\sample_custom.tga";
+    std::wstring pTga0 = outDir + L"\\sample_zeroalpha.tga";
     std::wstring pPpm = outDir + L"\\sample_custom.ppm";
+    std::wstring pPpm16 = outDir + L"\\sample_16bit_crlf.ppm";
+    std::wstring pPbm = outDir + L"\\sample_bitmap.pbm";
     std::wstring pSvg = outDir + L"\\sample_vector.svg";
 
     bool saveOk = master.Valid() &&
@@ -113,7 +176,10 @@ int RunSelfTest(const std::wstring& outDir) {
         ImageCodec::SaveImageFile(master, pBmp, ImageSaveFormat::Bmp) &&
         ImageCodec::SaveImageFile(master, pTif, ImageSaveFormat::Tiff) &&
         WriteSampleTga(pTga, 256, 192) &&
+        WriteSampleTgaZeroAlpha(pTga0, 64, 64) &&
         WriteSamplePpm(pPpm, 256, 192) &&
+        WriteSamplePpm16CrLf(pPpm16, 64, 48) &&
+        WriteSamplePbm(pPbm, 64, 64) &&
         WriteSampleSvg(pSvg);
 
     // 2. Decode every single format and verify dimensions
@@ -126,7 +192,15 @@ int RunSelfTest(const std::wstring& outDir) {
     bool decBmp = checkDecode(pBmp, 1920, 1080);
     bool decTif = checkDecode(pTif, 1920, 1080);
     bool decTga = checkDecode(pTga, 256, 192);
+    DecodedImage tga0Dec;
+    bool decTga0 = ImageCodec::LoadImageFile(pTga0, tga0Dec) && tga0Dec.Valid() &&
+                   tga0Dec.frames[0].pixels.Row(0)[3] == 255;
     bool decPpm = checkDecode(pPpm, 256, 192);
+    DecodedImage ppm16Dec;
+    bool decPpm16 = ImageCodec::LoadImageFile(pPpm16, ppm16Dec) && ppm16Dec.Valid() &&
+                    ppm16Dec.Width() == 64 && ppm16Dec.Height() == 48 &&
+                    ppm16Dec.frames[0].pixels.Row(0)[0] >= 120; // B channel ~128 (verifies no \r\n byte shift!)
+    bool decPbm = checkDecode(pPbm, 64, 64);
     DecodedImage svgDec;
     bool decSvg = ImageCodec::LoadImageFile(pSvg, svgDec) && svgDec.isSvg && svgDec.Width() == 400 && svgDec.Height() == 300;
 
@@ -170,7 +244,13 @@ int RunSelfTest(const std::wstring& outDir) {
     PixelBuffer thumb;
     bool thumbOk = ImageCodec::LoadThumbnail(pPng, 120, thumb) && thumb.width == 120;
     FolderScanner scanner;
-    bool scanOk = scanner.ScanFromPath(pPng) && scanner.Count() >= 7;
+    bool scanOk = scanner.ScanFromPath(pPng) && scanner.Count() >= 10;
+    // Verify compressed-byte prefetch -> LoadImageFromMemory hit path
+    auto curLoaded = scanner.LoadCurrentAndPreload(8192);
+    Sleep(120);
+    scanner.SetCurrentIndex(scanner.CurrentIndex() + 1);
+    auto nextLoaded = scanner.LoadCurrentAndPreload(8192);
+    bool prefetchOk = (curLoaded && curLoaded->Valid() && nextLoaded && nextLoaded->Valid());
 
     // 6. Isolated OCR verification from LitePhotos
     double memBeforeOcr = GetProcessMemoryStats().privateBytes / (1024.0 * 1024.0);
@@ -181,20 +261,23 @@ int RunSelfTest(const std::wstring& outDir) {
     rep << "d2d_ok=" << (d2dOk ? 1 : 0) << "\n";
     rep << "save_formats_ok=" << (saveOk ? 1 : 0) << "\n";
     rep << "decode_png=" << decPng << " jpg=" << decJpg << " bmp=" << decBmp << " tiff=" << decTif
-        << " tga=" << decTga << " ppm=" << decPpm << " svg=" << decSvg << "\n";
+        << " tga=" << decTga << " tga0=" << decTga0 << " ppm=" << decPpm
+        << " ppm16=" << decPpm16 << " pbm=" << decPbm << " svg=" << decSvg << "\n";
     rep << "svg_d2d_render_ok=" << (renderSvgOk ? 1 : 0) << "\n";
     rep << "gpu_edit_bake_ok=" << (editBakeOk ? 1 : 0) << "\n";
     rep << "histogram_ok=" << (hist.valid ? 1 : 0) << "\n";
     rep << "thumbnail_ok=" << (thumbOk ? 1 : 0) << "\n";
     rep << "folder_scan_count=" << scanner.Count() << "\n";
+    rep << "prefetch_mem_ok=" << (prefetchOk ? 1 : 0) << "\n";
     rep << "ocr_isolated_ok=" << (ocrOk ? 1 : 0) << "\n";
     rep << "ocr_text=" << WideToUtf8(ores.fullText) << "\n";
     rep << "mem_before_ocr_mb=" << memBeforeOcr << "\n";
     rep << "mem_after_ocr_mb=" << memAfterOcr << "\n";
     rep.close();
 
-    bool allPass = d2dOk && saveOk && decPng && decJpg && decBmp && decTif && decTga && decPpm &&
-                   decSvg && renderSvgOk && editBakeOk && hist.valid && thumbOk && scanOk && ocrOk;
+    bool allPass = d2dOk && saveOk && decPng && decJpg && decBmp && decTif && decTga && decTga0 &&
+                   decPpm && decPpm16 && decPbm && decSvg && renderSvgOk && editBakeOk &&
+                   hist.valid && thumbOk && scanOk && prefetchOk && ocrOk;
     return allPass ? 0 : 1;
 }
 
@@ -212,20 +295,20 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     }
 
     if (args.size() >= 2 && (args[1] == L"--version" || args[1] == L"-v")) {
-        const std::string ver = "LitePhotos v0.1.1 (LiteWinTools x64)\r\n";
+        const std::string ver = "LitePhotos v" LITEWINTOOLS_VERSION_STR " (LiteWinTools x64)\r\n";
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             DWORD written = 0;
             WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), ver.data(), static_cast<DWORD>(ver.size()), &written, nullptr);
             FreeConsole();
         } else {
-            MessageBoxW(nullptr, L"LitePhotos v0.1.1 (LiteWinTools x64)", L"LitePhotos", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(nullptr, L"LitePhotos v" LITEWINTOOLS_VERSION_WSTR L" (LiteWinTools x64)", L"LitePhotos", MB_OK | MB_ICONINFORMATION);
         }
         return 0;
     }
 
     if (args.size() >= 2 && (args[1] == L"--help" || args[1] == L"-h" || args[1] == L"/?")) {
         const wchar_t* helpMsg =
-            L"LitePhotos v0.1.1 — Windows 11 原生轻量全格式看图与快速调色工具\n\n"
+            L"LitePhotos v" LITEWINTOOLS_VERSION_WSTR L" — Windows 11 原生轻量全格式看图与快速调色工具\n\n"
             L"用法:\n"
             L"  LitePhotos.exe [图片或文件夹路径]\n\n"
             L"常用快捷键:\n"

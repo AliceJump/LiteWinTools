@@ -15,7 +15,8 @@ enum class CaptureMode {
     Window,
     Lasso,
     Ocr,
-    Record
+    Record,
+    Fullscreen
 };
 
 struct OverlayResult {
@@ -46,6 +47,9 @@ private:
     ~OverlayWindow() = default;
 
     bool Init(HINSTANCE hInst, CaptureMode initialMode);
+    void EnsureDeviceResources();
+    RectF GetMonitorClientRect(PointF clientPt) const;
+    float GetMonitorDpi(PointF clientPt) const;
     void LayoutModeBar();
     void LayoutActionBar();
     void Render();
@@ -54,16 +58,21 @@ private:
 
     int HitTestHandle(PointF pt) const;
     void UpdateHoveredWindow(PointF pt);
+    void BeginInlineText(PointF pos);
     void CommitInlineText();
+    void CancelInlineText();
     bool BakeSelected(PixelBuffer& out, bool applyBeautify = false);
     void ExecuteAction(int cmd);
     void Finish(OverlayResult::Action act);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     LRESULT HandleMessage(UINT msg, WPARAM wp, LPARAM lp);
 
     HWND hwnd_ = nullptr;
+    HINSTANCE hInst_ = nullptr;
     D2DContext d2d_;
+    uint64_t bitmapGen_ = 0;
     RECT virtualBounds_{};
     PixelBuffer desktopPixels_;
     ComPtr<ID2D1Bitmap1> desktopBitmap_;
@@ -91,13 +100,11 @@ private:
     float strokeWidth_ = 3.0f;
     bool drawingAnno_ = false;
     AnnotationItem draftAnno_;
-    bool textActive_ = false;
+    HWND textEditHwnd_ = nullptr;
+    HFONT textEditFont_ = nullptr;
+    HBRUSH textEditBg_ = nullptr;
+    WNDPROC origTextEditProc_ = nullptr;
     PointF textPos_{};
-    std::wstring textBuf_;
-
-    // OCR overlay inside selection
-    bool ocrActive_ = false;
-    OcrResult ocrResult_;
 
     // Floating UI bars
     RectF modeBarRect_{};

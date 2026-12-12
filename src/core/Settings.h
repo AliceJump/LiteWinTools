@@ -36,6 +36,7 @@ struct SnipSettings {
     int recordFps = 30;
     bool recordCursor = true;
     bool hijackSystemHotkeys = true;
+    int origPrintScreenSnip = -1; // -1 = not recorded yet, 0/1 = original HKCU value
     // Hotkey modifiers & VK (default Alt+A region, Alt+S full, Alt+D delay 3s, Alt+R record, Alt+O OCR)
     uint32_t hkRegionMod = 1;  // MOD_ALT
     uint32_t hkRegionVk = 'A';
@@ -47,7 +48,7 @@ struct SnipSettings {
     uint32_t hkRecordVk = 'R';
     uint32_t hkOcrMod = 1;     // MOD_ALT
     uint32_t hkOcrVk = 'O';
-    std::wstring ocrLang = L"zh-Hans-CN";
+    std::wstring ocrLang;      // legacy override; empty => use unified [Ocr] Lang
 };
 
 struct PhotosSettings {
@@ -58,7 +59,7 @@ struct PhotosSettings {
     int slideshowIntervalMs = 3000;
     bool pixelGridWhenZoomed = true;
     int jpegSaveQuality = 92;
-    std::wstring ocrLang = L"zh-Hans-CN";
+    std::wstring ocrLang;            // legacy override; empty => use unified [Ocr] Lang
 };
 
 class SettingsStore {

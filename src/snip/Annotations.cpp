@@ -21,9 +21,14 @@ RectF AnnotationItem::BoundingBox() const {
         return { p0.x - rad, p0.y - rad, p0.x + rad, p0.y + rad };
     }
     if (type == AnnotationTool::Text) {
-        float w = std::max(60.0f, static_cast<float>(text.size()) * fontSize * 0.65f + 16.0f);
+        if (measuredW > 1.0f && measuredH > 1.0f) {
+            return { p0.x - 6.0f, p0.y - 3.0f, p0.x + measuredW + 8.0f, p0.y + measuredH + 4.0f };
+        }
+        float w = 0.0f;
+        for (wchar_t ch : text) w += (ch > 0x7F) ? (fontSize * 1.05f) : (fontSize * 0.62f);
+        w = std::max(48.0f, w + 16.0f);
         float h = std::max(fontSize * 1.5f, 30.0f);
-        return { p0.x, p0.y, p0.x + w, p0.y + h };
+        return { p0.x - 6.0f, p0.y - 3.0f, p0.x + w, p0.y + h };
     }
     return RectF{ p0.x, p0.y, p1.x, p1.y }.Normalized();
 }
@@ -37,28 +42,39 @@ void AnnotationItem::Translate(float dx, float dy) {
     }
 }
 
+void AnnotationStore::PushUndoSnapshot() {
+    undoHistory_.push_back(items_);
+    if (undoHistory_.size() > 100) {
+        undoHistory_.erase(undoHistory_.begin());
+    }
+    redoHistory_.clear();
+}
+
 void AnnotationStore::Add(AnnotationItem item) {
+    PushUndoSnapshot();
     items_.push_back(std::move(item));
-    redoStack_.clear();
 }
 
 bool AnnotationStore::Undo() {
-    if (items_.empty()) return false;
-    redoStack_.push_back(std::move(items_.back()));
-    items_.pop_back();
+    if (undoHistory_.empty()) return false;
+    redoHistory_.push_back(std::move(items_));
+    items_ = std::move(undoHistory_.back());
+    undoHistory_.pop_back();
     return true;
 }
 
 bool AnnotationStore::Redo() {
-    if (redoStack_.empty()) return false;
-    items_.push_back(std::move(redoStack_.back()));
-    redoStack_.pop_back();
+    if (redoHistory_.empty()) return false;
+    undoHistory_.push_back(std::move(items_));
+    items_ = std::move(redoHistory_.back());
+    redoHistory_.pop_back();
     return true;
 }
 
 void AnnotationStore::Clear() {
     items_.clear();
-    redoStack_.clear();
+    undoHistory_.clear();
+    redoHistory_.clear();
 }
 
 int AnnotationStore::NextStepNumber() const {
@@ -69,31 +85,66 @@ int AnnotationStore::NextStepNumber() const {
     return mx + 1;
 }
 
+namespace {
+float DistPointToSegment(PointF p, PointF a, PointF b) {
+    float vx = b.x - a.x, vy = b.y - a.y;
+    float len2 = vx * vx + vy * vy;
+    if (len2 < 1e-4f) return std::hypot(p.x - a.x, p.y - a.y);
+    float t = Clamp(((p.x - a.x) * vx + (p.y - a.y) * vy) / len2, 0.0f, 1.0f);
+    return std::hypot(p.x - (a.x + t * vx), p.y - (a.y + t * vy));
+}
+} // namespace
+
 int AnnotationStore::HitTest(PointF imgPt, float tolerance) const {
     for (int i = static_cast<int>(items_.size()) - 1; i >= 0; --i) {
-        RectF bb = items_[i].BoundingBox().Inflated(tolerance, tolerance);
-        if (bb.Contains(imgPt.x, imgPt.y)) return i;
+        const auto& it = items_[i];
+        float tol = std::max(tolerance, it.strokeWidth * 0.75f + 4.0f);
+        RectF bb = it.BoundingBox().Inflated(tol, tol);
+        if (!bb.Contains(imgPt.x, imgPt.y)) continue;
+
+        if (it.type == AnnotationTool::Line || it.type == AnnotationTool::Arrow) {
+            if (DistPointToSegment(imgPt, it.p0, it.p1) <= tol + 4.0f) return i;
+            continue;
+        }
+        if (it.type == AnnotationTool::Pen || it.type == AnnotationTool::Highlighter) {
+            float strokeTol = (it.type == AnnotationTool::Highlighter) ? std::max(tol, it.strokeWidth * 2.5f) : tol;
+            for (size_t k = 1; k < it.points.size(); ++k) {
+                if (DistPointToSegment(imgPt, it.points[k - 1], it.points[k]) <= strokeTol) return i;
+            }
+            continue;
+        }
+        if (it.type == AnnotationTool::Rect && !it.filled) {
+            RectF nr = RectF{ it.p0.x, it.p0.y, it.p1.x, it.p1.y }.Normalized();
+            RectF inner = nr.Inflated(-tol, -tol);
+            if (inner.Empty() || !inner.Contains(imgPt.x, imgPt.y)) return i;
+            continue;
+        }
+        if (it.type == AnnotationTool::Ellipse && !it.filled) {
+            RectF nr = RectF{ it.p0.x, it.p0.y, it.p1.x, it.p1.y }.Normalized();
+            float rx = std::max(1.0f, nr.Width() * 0.5f);
+            float ry = std::max(1.0f, nr.Height() * 0.5f);
+            float cx = (nr.left + nr.right) * 0.5f;
+            float cy = (nr.top + nr.bottom) * 0.5f;
+            float nx = (imgPt.x - cx) / rx;
+            float ny = (imgPt.y - cy) / ry;
+            float d = std::hypot(nx, ny);
+            float rimTol = tol / std::min(rx, ry);
+            if (std::fabs(d - 1.0f) <= std::max(0.18f, rimTol)) return i;
+            continue;
+        }
+        return i;
     }
     return -1;
 }
 
 bool AnnotationStore::DeleteAt(int index) {
     if (index < 0 || index >= static_cast<int>(items_.size())) return false;
+    PushUndoSnapshot();
     items_.erase(items_.begin() + index);
-    redoStack_.clear();
     return true;
 }
 
 namespace {
-
-ComPtr<ID2D1StrokeStyle> MakeRoundStyle(ID2D1Factory6* factory) {
-    ComPtr<ID2D1StrokeStyle> st;
-    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-        D2D1_LINE_JOIN_ROUND, 10.0f);
-    factory->CreateStrokeStyle(props, nullptr, 0, st.ReleaseAndGetAddressOf());
-    return st;
-}
 
 void RenderMosaicRect(D2DContext& ctx, const RectF& rect, const PixelBuffer& src, int blockSz) {
     if (!src.Valid() || rect.Empty()) return;
@@ -137,10 +188,29 @@ void RenderMosaicRect(D2DContext& ctx, const RectF& rect, const PixelBuffer& src
 void RenderBlurRect(D2DContext& ctx, const RectF& rect, ID2D1Bitmap1* srcBmp, float stdDev) {
     if (!srcBmp || rect.Empty()) return;
     auto* dc = ctx.DC();
+    float sd = Clamp(stdDev, 4.0f, 32.0f);
+    auto bsz = srcBmp->GetSize();
+
+    // Crop source to padded local patch BEFORE GaussianBlur so WARP doesn't blur the entire 4K desktop!
+    float pad = sd * 3.0f;
+    D2D1_VECTOR_4F cropVec = D2D1::Vector4F(
+        Clamp(rect.left - pad, 0.0f, bsz.width),
+        Clamp(rect.top - pad, 0.0f, bsz.height),
+        Clamp(rect.right + pad, 0.0f, bsz.width),
+        Clamp(rect.bottom + pad, 0.0f, bsz.height));
+    if (cropVec.z <= cropVec.x || cropVec.w <= cropVec.y) return;
+
+    ComPtr<ID2D1Effect> cropFx;
     ComPtr<ID2D1Effect> blur;
     if (FAILED(dc->CreateEffect(CLSID_D2D1GaussianBlur, blur.ReleaseAndGetAddressOf())) || !blur) return;
-    blur->SetInput(0, srcBmp);
-    blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, Clamp(stdDev, 4.0f, 32.0f));
+    if (SUCCEEDED(dc->CreateEffect(CLSID_D2D1Crop, cropFx.ReleaseAndGetAddressOf())) && cropFx) {
+        cropFx->SetInput(0, srcBmp);
+        cropFx->SetValue(D2D1_CROP_PROP_RECT, cropVec);
+        blur->SetInputEffect(0, cropFx.Get());
+    } else {
+        blur->SetInput(0, srcBmp);
+    }
+    blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, sd);
     blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
 
     dc->PushAxisAlignedClip(ToD2D(rect), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -159,7 +229,7 @@ void AnnotationStore::RenderItem(
     auto* dc = ctx.DC();
     if (!dc) return;
 
-    auto roundStyle = MakeRoundStyle(ctx.D2DFactory());
+    auto* roundStyle = ctx.RoundSolidStroke();
     RectF nr = RectF{ item.p0.x, item.p0.y, item.p1.x, item.p1.y }.Normalized();
 
     switch (item.type) {
@@ -168,7 +238,7 @@ void AnnotationStore::RenderItem(
         if (item.filled) {
             dc->FillRoundedRectangle(rr, ctx.SolidBrush(item.color.WithAlpha(0.25f)));
         }
-        dc->DrawRoundedRectangle(rr, ctx.SolidBrush(item.color), item.strokeWidth, roundStyle.Get());
+        dc->DrawRoundedRectangle(rr, ctx.SolidBrush(item.color), item.strokeWidth, roundStyle);
         break;
     }
     case AnnotationTool::Ellipse: {
@@ -178,11 +248,11 @@ void AnnotationStore::RenderItem(
         if (item.filled) {
             dc->FillEllipse(el, ctx.SolidBrush(item.color.WithAlpha(0.25f)));
         }
-        dc->DrawEllipse(el, ctx.SolidBrush(item.color), item.strokeWidth, roundStyle.Get());
+        dc->DrawEllipse(el, ctx.SolidBrush(item.color), item.strokeWidth, roundStyle);
         break;
     }
     case AnnotationTool::Line:
-        dc->DrawLine(ToD2D(item.p0), ToD2D(item.p1), ctx.SolidBrush(item.color), item.strokeWidth, roundStyle.Get());
+        dc->DrawLine(ToD2D(item.p0), ToD2D(item.p1), ctx.SolidBrush(item.color), item.strokeWidth, roundStyle);
         break;
 
     case AnnotationTool::Arrow: {
@@ -195,7 +265,7 @@ void AnnotationStore::RenderItem(
         float headLen = Clamp(item.strokeWidth * 4.2f, 12.0f, std::min(34.0f, len * 0.45f));
         float headW = headLen * 0.58f;
         PointF shaftEnd{ item.p1.x - ux * headLen * 0.72f, item.p1.y - uy * headLen * 0.72f };
-        dc->DrawLine(ToD2D(item.p0), ToD2D(shaftEnd), ctx.SolidBrush(item.color), item.strokeWidth, roundStyle.Get());
+        dc->DrawLine(ToD2D(item.p0), ToD2D(shaftEnd), ctx.SolidBrush(item.color), item.strokeWidth, roundStyle);
 
         PointF base{ item.p1.x - ux * headLen, item.p1.y - uy * headLen };
         PointF left{ base.x - uy * headW, base.y + ux * headW };
@@ -236,7 +306,7 @@ void AnnotationStore::RenderItem(
 
             ColorF col = (item.type == AnnotationTool::Highlighter) ? item.color.WithAlpha(0.38f) : item.color;
             float w = (item.type == AnnotationTool::Highlighter) ? std::max(14.0f, item.strokeWidth * 4.5f) : item.strokeWidth;
-            dc->DrawGeometry(pg.Get(), ctx.SolidBrush(col), w, roundStyle.Get());
+            dc->DrawGeometry(pg.Get(), ctx.SolidBrush(col), w, roundStyle);
         }
         break;
     }
@@ -256,18 +326,20 @@ void AnnotationStore::RenderItem(
 
     case AnnotationTool::Text: {
         if (item.text.empty()) break;
-        PointF sz = ctx.MeasureText(item.text, item.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1600.0f);
+        PointF sz = (item.measuredW > 1.0f && item.measuredH > 1.0f)
+            ? PointF{ item.measuredW, item.measuredH }
+            : ctx.MeasureText(item.text, item.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1600.0f);
         RectF bg{ item.p0.x - 6.0f, item.p0.y - 3.0f, item.p0.x + sz.x + 8.0f, item.p0.y + sz.y + 4.0f };
         // Subtle dark/light backdrop behind text for legibility on any screenshot
         float lum = 0.299f * item.color.r + 0.587f * item.color.g + 0.114f * item.color.b;
         ColorF pillBg = (lum > 0.45f) ? ColorF{ 0.08f, 0.08f, 0.10f, 0.62f } : ColorF{ 1.0f, 1.0f, 1.0f, 0.72f };
         dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(bg), 5.0f, 5.0f), ctx.SolidBrush(pillBg));
 
-        auto fmt = ctx.CreateTextFormat(item.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+        auto* fmt = ctx.GetCachedTextFormat(item.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_NEAR, false);
         if (fmt) {
             RectF tr{ item.p0.x, item.p0.y, item.p0.x + sz.x + 12.0f, item.p0.y + sz.y + 8.0f };
-            dc->DrawText(item.text.data(), static_cast<UINT32>(item.text.size()), fmt.Get(),
+            dc->DrawText(item.text.data(), static_cast<UINT32>(item.text.size()), fmt,
                 ToD2D(tr), ctx.SolidBrush(item.color));
         }
         break;

@@ -11,6 +11,8 @@ namespace lite {
 
 namespace {
 constexpr wchar_t kRecBarClass[] = L"LiteSnip_RecorderBar";
+constexpr wchar_t kRecBorderClass[] = L"LiteSnip_RecorderBorder";
+constexpr COLORREF kBorderKeyColor = RGB(1, 2, 3);
 constexpr UINT_PTR kBarTimerId = 10;
 
 enum RecBarBtn {
@@ -19,16 +21,18 @@ enum RecBarBtn {
     BTN_CANCEL
 };
 
-bool InitSinkWriter(
+bool InitSinkWriterAttempt(
     const std::wstring& path,
     uint32_t width,
     uint32_t height,
     uint32_t fps,
+    bool enableHwTransforms,
     ComPtr<IMFSinkWriter>& writerOut,
     DWORD& streamIdxOut) {
+    writerOut.Reset();
     ComPtr<IMFAttributes> attrs;
     if (SUCCEEDED(MFCreateAttributes(attrs.ReleaseAndGetAddressOf(), 2))) {
-        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, TRUE);
+        attrs->SetUINT32(MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, enableHwTransforms ? TRUE : FALSE);
         attrs->SetUINT32(MF_LOW_LATENCY, TRUE);
     }
 
@@ -50,7 +54,7 @@ bool InitSinkWriter(
 
     if (FAILED(writerOut->AddStream(outType.Get(), &streamIdxOut))) return false;
 
-    // Input RGB32 (BGRA bottom-up or top-down with explicit stride)
+    // Input RGB32 (top-down with positive stride)
     ComPtr<IMFMediaType> inType;
     if (FAILED(MFCreateMediaType(inType.ReleaseAndGetAddressOf()))) return false;
     inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
@@ -64,6 +68,21 @@ bool InitSinkWriter(
     if (FAILED(writerOut->SetInputMediaType(streamIdxOut, inType.Get(), nullptr))) return false;
     if (FAILED(writerOut->BeginWriting())) return false;
     return true;
+}
+
+bool InitSinkWriter(
+    const std::wstring& path,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    ComPtr<IMFSinkWriter>& writerOut,
+    DWORD& streamIdxOut) {
+    if (InitSinkWriterAttempt(path, width, height, fps, true, writerOut, streamIdxOut)) {
+        return true;
+    }
+    writerOut.Reset();
+    DeleteFileW(path.c_str());
+    return InitSinkWriterAttempt(path, width, height, fps, false, writerOut, streamIdxOut);
 }
 
 bool WriteVideoFrame(
@@ -151,6 +170,64 @@ bool ScreenRecorder::RecordHeadless(const RECT& captureRect, const std::wstring&
     return ok;
 }
 
+LRESULT CALLBACK ScreenRecorder::BorderWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps{};
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc{};
+        GetClientRect(hwnd, &rc);
+        HBRUSH keyBr = CreateSolidBrush(kBorderKeyColor);
+        FillRect(hdc, &rc, keyBr);
+        DeleteObject(keyBr);
+
+        HPEN pen = CreatePen(PS_SOLID, 2, RGB(255, 72, 72));
+        HGDIOBJ oldPen = SelectObject(hdc, pen);
+        HGDIOBJ oldBr = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        Rectangle(hdc, 1, 1, rc.right - 1, rc.bottom - 1);
+        SelectObject(hdc, oldBr);
+        SelectObject(hdc, oldPen);
+        DeleteObject(pen);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
+    if (msg == WM_ERASEBKGND) return 1;
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+void ScreenRecorder::CreateBorderWindow(HINSTANCE hInst) {
+    static bool regBorder = false;
+    if (!regBorder) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = BorderWndProc;
+        wc.hInstance = hInst;
+        wc.lpszClassName = kRecBorderClass;
+        RegisterClassExW(&wc);
+        regBorder = true;
+    }
+    int pad = 3;
+    borderHwnd_ = CreateWindowExW(
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE,
+        kRecBorderClass, L"",
+        WS_POPUP,
+        captureRect_.left - pad, captureRect_.top - pad,
+        (captureRect_.right - captureRect_.left) + pad * 2,
+        (captureRect_.bottom - captureRect_.top) + pad * 2,
+        nullptr, nullptr, hInst, nullptr);
+    if (borderHwnd_) {
+        SetLayeredWindowAttributes(borderHwnd_, kBorderKeyColor, 255, LWA_COLORKEY);
+        SetWindowDisplayAffinity(borderHwnd_, WDA_EXCLUDEFROMCAPTURE);
+        ShowWindow(borderHwnd_, SW_SHOWNOACTIVATE);
+    }
+}
+
+void ScreenRecorder::DestroyBorderWindow() {
+    if (borderHwnd_ && IsWindow(borderHwnd_)) {
+        DestroyWindow(borderHwnd_);
+    }
+    borderHwnd_ = nullptr;
+}
+
 bool ScreenRecorder::Start(
     HINSTANCE hInst,
     const RECT& captureRect,
@@ -173,6 +250,7 @@ bool ScreenRecorder::Start(
     keepFile_.store(true);
     framesWritten_.store(0);
     elapsedMs_.store(0);
+    finishing_ = false;
 
     static bool reg = false;
     if (!reg) {
@@ -186,11 +264,17 @@ bool ScreenRecorder::Start(
         reg = true;
     }
 
+    // Place control bar on the monitor containing captureRect_
+    HMONITOR mon = MonitorFromRect(&captureRect_, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi{ sizeof(mi) };
+    RECT monRc{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+    if (mon && GetMonitorInfoW(mon, &mi)) monRc = mi.rcWork;
+
     float dpi = GetWindowDpiScale(nullptr);
     int barW = DipToPx(296.0f, dpi);
     int barH = DipToPx(44.0f, dpi);
-    int sx = (GetSystemMetrics(SM_CXSCREEN) - barW) / 2;
-    int sy = DipToPx(14.0f, dpi);
+    int sx = monRc.left + ((monRc.right - monRc.left) - barW) / 2;
+    int sy = monRc.top + DipToPx(14.0f, dpi);
 
     barHwnd_ = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -206,9 +290,24 @@ bool ScreenRecorder::Start(
     d2d_.Initialize(barHwnd_, static_cast<uint32_t>(barW), static_cast<uint32_t>(barH));
     BuildBarButtons();
 
-    running_.store(true);
-    worker_ = std::thread(&ScreenRecorder::CaptureThreadProc, this);
+    std::promise<bool> initPromise;
+    auto initFuture = initPromise.get_future();
 
+    running_.store(true);
+    worker_ = std::thread(&ScreenRecorder::CaptureThreadProc, this, std::move(initPromise));
+
+    if (!initFuture.get()) {
+        running_.store(false);
+        if (worker_.joinable()) worker_.join();
+        d2d_.Shutdown();
+        DestroyWindow(barHwnd_);
+        barHwnd_ = nullptr;
+        MessageBoxW(nullptr, L"无法初始化 Media Foundation H.264 录屏编码器，请检查保存路径或选区尺寸。",
+            L"LiteSnip 录屏失败", MB_OK | MB_ICONERROR);
+        return false;
+    }
+
+    CreateBorderWindow(hInst);
     ShowWindow(barHwnd_, SW_SHOW);
     SetTimer(barHwnd_, kBarTimerId, 200, nullptr);
     RenderBar();
@@ -216,19 +315,24 @@ bool ScreenRecorder::Start(
 }
 
 void ScreenRecorder::Stop(bool keepFile) {
-    if (!running_.load()) return;
+    bool wasRunning = running_.exchange(false);
     keepFile_.store(keepFile);
-    running_.store(false);
     if (worker_.joinable()) worker_.join();
+    DestroyBorderWindow();
     if (barHwnd_ && IsWindow(barHwnd_)) {
-        KillTimer(barHwnd_, kBarTimerId);
-        d2d_.Shutdown();
-        DestroyWindow(barHwnd_);
+        HWND h = barHwnd_;
         barHwnd_ = nullptr;
+        KillTimer(h, kBarTimerId);
+        d2d_.Shutdown();
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        DestroyWindow(h);
     }
+    (void)wasRunning;
 }
 
 void ScreenRecorder::FinishAndClose(bool keepFile) {
+    if (finishing_) return;
+    finishing_ = true;
     bool saved = false;
     Stop(keepFile);
     if (keepFile && framesWritten_.load() > 0) {
@@ -242,7 +346,7 @@ void ScreenRecorder::FinishAndClose(bool keepFile) {
     }
 }
 
-void ScreenRecorder::CaptureThreadProc() {
+void ScreenRecorder::CaptureThreadProc(std::promise<bool> initReady) {
     timeBeginPeriod(1);
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool coInit = (coHr == S_OK || coHr == S_FALSE);
@@ -253,13 +357,21 @@ void ScreenRecorder::CaptureThreadProc() {
 
     ComPtr<IMFSinkWriter> writer;
     DWORD streamIdx = 0;
-    if (mfOk && InitSinkWriter(outputPath_, w, h, static_cast<uint32_t>(fps_), writer, streamIdx)) {
-        LARGE_INTEGER freq{}, lastTick{};
-        QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&lastTick);
+    GdiRectCapturer capturer;
+    bool ok = mfOk &&
+              capturer.Initialize(captureRect_) &&
+              InitSinkWriter(outputPath_, w, h, static_cast<uint32_t>(fps_), writer, streamIdx);
+    initReady.set_value(ok);
 
-        int64_t frameDur100ns = 10000000LL / fps_;
-        int64_t sampleTime = 0;
+    if (ok) {
+        LARGE_INTEGER freq{}, startTick{}, pauseStart{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&startTick);
+        bool wasPaused = false;
+        int64_t pausedTicks = 0;
+
+        int64_t nominalDur100ns = 10000000LL / fps_;
+        int64_t lastSampleTime = -1;
         double frameIntervalMs = 1000.0 / fps_;
         PixelBuffer frame;
 
@@ -267,11 +379,28 @@ void ScreenRecorder::CaptureThreadProc() {
             LARGE_INTEGER t0{};
             QueryPerformanceCounter(&t0);
 
-            if (!paused_.load()) {
-                if (ScreenCapture::CaptureRectGdi(captureRect_, frame, captureCursor_) &&
-                    frame.width == static_cast<int>(w) && frame.height == static_cast<int>(h)) {
-                    if (WriteVideoFrame(writer.Get(), streamIdx, frame, sampleTime, frameDur100ns)) {
-                        sampleTime += frameDur100ns;
+            bool curPaused = paused_.load();
+            if (curPaused) {
+                if (!wasPaused) {
+                    pauseStart = t0;
+                    wasPaused = true;
+                }
+            } else {
+                if (wasPaused) {
+                    pausedTicks += (t0.QuadPart - pauseStart.QuadPart);
+                    wasPaused = false;
+                }
+                // True wall-clock timestamp (100ns units) excluding pause duration -> 1:1 playback speed!
+                int64_t activeTicks = std::max<int64_t>(0, t0.QuadPart - startTick.QuadPart - pausedTicks);
+                int64_t sampleTime = (activeTicks * 10000000LL) / freq.QuadPart;
+                if (lastSampleTime >= 0 && sampleTime <= lastSampleTime) {
+                    sampleTime = lastSampleTime + 10000LL; // strictly monotonic (+1ms)
+                }
+                int64_t dur = (lastSampleTime >= 0) ? std::max<int64_t>(nominalDur100ns, sampleTime - lastSampleTime) : nominalDur100ns;
+
+                if (capturer.Capture(frame, captureCursor_)) {
+                    if (WriteVideoFrame(writer.Get(), streamIdx, frame, sampleTime, dur)) {
+                        lastSampleTime = sampleTime;
                         framesWritten_.fetch_add(1);
                         elapsedMs_.store(static_cast<uint64_t>(sampleTime / 10000LL));
                     }
@@ -290,6 +419,7 @@ void ScreenRecorder::CaptureThreadProc() {
         }
     }
 
+    capturer.Reset();
     writer.Reset();
     if (mfOk) MFShutdown();
     if (coInit) CoUninitialize();
@@ -445,6 +575,34 @@ LRESULT ScreenRecorder::HandleBarMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        draggingBar_ = false;
+        pressedBtn_ = -1;
+        return 0;
+
+    case WM_SETTINGCHANGE:
+        RefreshThemeCache();
+        ApplyWin11WindowStyle(barHwnd_, IsSystemDarkMode(), false, true);
+        RenderBar();
+        return 0;
+
+    case WM_DPICHANGED: {
+        const auto* rc = reinterpret_cast<const RECT*>(lp);
+        if (rc) {
+            int nw = rc->right - rc->left;
+            int nh = rc->bottom - rc->top;
+            SetWindowPos(barHwnd_, HWND_TOPMOST, rc->left, rc->top, nw, nh, SWP_NOACTIVATE);
+            d2d_.Resize(static_cast<uint32_t>(std::max(1, nw)), static_cast<uint32_t>(std::max(1, nh)));
+            BuildBarButtons();
+            RenderBar();
+        }
+        return 0;
+    }
+
+    case WM_CLOSE:
+    case WM_DESTROY:
+        FinishAndClose(true);
+        return 0;
     }
     return DefWindowProcW(barHwnd_, msg, wp, lp);
 }

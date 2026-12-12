@@ -4,12 +4,12 @@
 
 无第三方 GUI 框架依赖，静态链接运行库（`/MT`），绿色单文件即点即用；默认不修改、不卸载系统原有组件。
 
-| v0.1.1 下载 | 体积 | 说明 |
+| v0.2.0 下载 | 体积 | 说明 |
 | --- | ---: | --- |
-| [**LiteSnip.exe**（单文件截图）](https://github.com/AliceJump/LiteWinTools/releases/download/v0.1.1/LiteSnip.exe) | ~751 KiB | 单个 EXE 即可运行。含全局截图热键接管、实时聚光自由套索、非破坏性矢量标注、屏幕置顶贴图、H.264 MP4 录屏，以及视觉 API（Tier D）+ 系统原生快识（Tier A）隔离 OCR。 |
-| [**LitePhotos.exe**（单文件看图）](https://github.com/AliceJump/LiteWinTools/releases/download/v0.1.1/LitePhotos.exe) | ~691 KiB | 单个 EXE 即可运行。支持 15+ 种主流与专业图片格式、Direct2D 原生 SVG 矢量渲染、GIF 逐帧控制、GPU 实时调色与滤镜裁剪、双图同步对比、EXIF 直方图与隔离 OCR。 |
-| [**Lite 轻量合集 ZIP**](https://github.com/AliceJump/LiteWinTools/releases/download/v0.1.1/LiteWinTools-v0.1.1-lite-windows-x64.zip) | ~729 KiB | 包含 `LiteSnip.exe` + `LitePhotos.exe` 双单文件，零外部 DLL 依赖，解压即用。 |
-| [**Full 离线完整版 ZIP**](https://github.com/AliceJump/LiteWinTools/releases/download/v0.1.1/LiteWinTools-v0.1.1-full-windows-x64.zip) | ~18.7 MiB | 在双主程序基础上预置 `models/ocr/`（`onnxruntime.dll` + PP-OCRv4 Mobile 检测/识别模型与词典），解压到可写目录即可离线使用 **D → B → A 全三层自动回退 OCR**。 |
+| [**LiteSnip.exe**（单文件截图）](https://github.com/AliceJump/LiteWinTools/releases/download/v0.2.0/LiteSnip.exe) | 828 KiB | 单个 EXE 即可运行。含全局截图热键接管（退出自动还原系统原设置）、选区/套索/全屏统一即拷即退、原生中文 IME 内联文字标注、全操作撤销栈、屏幕置顶贴图、H.264 MP4 录屏，以及异步可取消的视觉 API（Tier D）+ 系统原生快识（Tier A）隔离 OCR。 |
+| [**LitePhotos.exe**（单文件看图）](https://github.com/AliceJump/LiteWinTools/releases/download/v0.2.0/LitePhotos.exe) | 736 KiB | 单个 EXE 即可运行。支持 15+ 种主流与专业图片格式（含 PBM/16-bit PNM）、Direct2D 原生 SVG 矢量渲染与缩略图、GIF 逐帧控制、GPU 实时调色与滤镜裁剪、任意双图同步对比（含 SVG）、原子安全保存、EXIF 直方图与异步隔离 OCR。 |
+| [**Lite 轻量合集 ZIP**](https://github.com/AliceJump/LiteWinTools/releases/download/v0.2.0/LiteWinTools-v0.2.0-lite-windows-x64.zip) | ~771 KiB | 包含 `LiteSnip.exe` + `LitePhotos.exe` 双单文件，零外部 DLL 依赖，解压即用。 |
+| [**Full 离线完整版 ZIP**](https://github.com/AliceJump/LiteWinTools/releases/download/v0.2.0/LiteWinTools-v0.2.0-full-windows-x64.zip) | ~18.7 MiB | 在双主程序基础上预置 `models/ocr/`（`onnxruntime.dll` + PP-OCRv4 Mobile 检测/识别模型与词典，全量 SHA-256 校验），解压到可写目录即可离线使用 **D → B → A 全三层自动回退 OCR**。 |
 
 [发布记录](https://github.com/AliceJump/LiteWinTools/releases) · [架构设计文档](docs/ARCHITECTURE.md) · [第三方开源声明](THIRD_PARTY_NOTICES.md)
 
@@ -22,11 +22,11 @@
 | 工具 / 运行状态 | 二进制体积 | 冷启动耗时 | 工作集 (Working Set) | 私有内存 (Private) | 生命周期行为 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | 系统 `SnippingTool.exe`（后台挂起） | — | — | ~10.5 MB | **~74.7 MB** | 关闭窗口后仍驻留后台 |
-| **`LiteSnip.exe --tray`（托盘守护）** | **748 KiB** | — | **~0.25 MB** | **~1.4–1.5 MB** | **零图形 / OCR / 网络 DLL 加载**，常驻降低约 98% |
-| **`LiteSnip.exe --edit`（标注编辑器）** | 748 KiB | **~67–86 ms** | ~44.6 MB | **~34.5 MB** | 关闭窗口进程即退，内存归 **0 MB** |
+| **`LiteSnip.exe --tray`（托盘守护）** | **828 KiB** | — | **~0.24 MB** | **~1.4–1.7 MB** | **零图形 / OCR / 网络 / COM DLL 加载**，常驻降低约 98% |
+| **`LiteSnip.exe --edit`（标注编辑器）** | 828 KiB | **~56–80 ms** | ~47.9 MB | **~21.0 MB** | 关闭窗口进程即退，内存归 **0 MB** |
 | 系统 `Microsoft.Photos.exe`（后台挂起） | — | — | ~2.8 MB | **~117.5 MB** | UWP 挂起缓存常驻超百兆 |
-| **`LitePhotos.exe`（空看图窗口）** | **692 KiB** | **~70–107 ms** | ~28.4 MB | **~14.8 MB** | 无后台常驻，关闭窗口即归 **0 MB** |
-| **三层隔离 OCR 子进程（A / B / D）** | — | — | — | **+0.00 MB 残留** | 共享内存驱动短命 `--ocr-worker`，识别完立即退出释放 |
+| **`LitePhotos.exe`（空看图窗口）** | **736 KiB** | **~51–90 ms** | ~28.5 MB | **~9.7 MB** | 无后台常驻，关闭窗口即归 **0 MB** |
+| **三层异步隔离 OCR 子进程（A / B / D）** | — | — | — | **+0.00 MB 残留** | 后台异步调度短命 `--ocr-worker`，不阻塞 UI，识别完立即退出释放 |
 
 ---
 
@@ -51,16 +51,16 @@
 
 ### 快速上手
 1. 双击 `LiteSnip.exe`（默认等效 `--tray`），程序静默驻留在系统托盘（再次双击已运行的 `LiteSnip.exe` 会直接唤起一次区域截图）。
-2. 默认自动接管系统截图热键（可在托盘右键菜单随时开关「接管系统截图键」，关闭时自动恢复系统原设置；若需在管理员权限窗口内拦截全局热键，请以管理员身份运行 `LiteSnip.exe`）：
+2. 默认自动接管系统截图热键（首次接管前自动记录系统 `PrintScreenKeyForSnippingEnabled` 原始状态，在托盘右键菜单关闭「接管系统截图键」或退出 `LiteSnip` 时自动还原系统原设置；全局热键冲突时通过托盘气泡明确提醒；若需在管理员权限窗口内拦截全局热键，请以管理员身份运行 `LiteSnip.exe`）：
    - **`Win + Shift + S`** / **`PrintScreen`** / **`Alt + A`**：区域 / 智能窗口探测截图
-   - **`Win + Shift + T`** / **`Alt + O`**：框选即提字（弹出可一键切换 D/B/A 引擎的悬浮 OCR 编辑器并自动复制）
+   - **`Win + Shift + T`** / **`Alt + O`**：框选即提字（弹出可一键切换 D/B/A 引擎、支持后台异步取消的悬浮 OCR 编辑器并自动复制）
    - **`Alt + PrintScreen`**：智能窗口截图（基于 `DWMWA_EXTENDED_FRAME_BOUNDS` 精准剔除 Win11 隐形阴影边）
-   - **`Ctrl + PrintScreen`** / **`Alt + S`**：全屏截图
-   - **`Alt + D`**：延时 3 秒截图（带置顶倒计时浮窗）
-   - **`Alt + R`**：区域录屏（原生 Media Foundation H.264 MP4 编码，零 FFmpeg 依赖）
-3. **松手即复制与临时标注切换**：
-   - 默认开启「画完选区 / 自由套索松手立即复制到剪贴板」（免点确认对号）。
-   - 需要停留在工具栏画箭头、打码、贴图或二次精调选区时：**按住 `Ctrl` 再松开鼠标**即可停留在选区工具栏，也可在截图顶栏或托盘菜单切换该默认行为。
+   - **`Ctrl + PrintScreen`** / **`Alt + S`**：全屏截图（与区域/套索一致：开启默认即拷时直接写入剪贴板并退出，免进编辑器）
+   - **`Alt + D`**：延时 3 秒截图（带置顶可 `Esc` 取消的倒计时浮窗）
+   - **`Alt + R`**：区域录屏（带免入镜录屏红框，原生 Media Foundation H.264 MP4 硬/软编码自动回退，真实 QPC 时间轴，零 FFmpeg 依赖）
+3. **捕获即复制与临时标注切换（全模式行为一致）**：
+   - 默认开启「捕获后立即复制到剪贴板」：无论是**矩形选区、单击窗口、自由套索还是全屏截图**，完成后均立即复制到剪贴板并退出（免点确认对号、不强跳编辑器）。
+   - 需要停留在工具栏画箭头、打码、贴图或二次精调选区时：**按住 `Ctrl` 再松开鼠标（或按住 `Ctrl` 点击顶栏全屏）**即可停留在选区标注工具栏，也可在截图顶栏或托盘菜单切换该默认行为。
 
 ### 截图选区与标注编辑器快捷键
 
@@ -71,9 +71,9 @@
 | `方向键` / `Shift + 方向键` | 1px 精细平移选区 / 1px 微调选区宽高；拖拽时按住 `Shift` 锁定正方形。 |
 | `T`（选区） / `P`（编辑器） | **屏幕置顶贴图（Pin to Screen）**：支持拖拽、滚轮缩放、`Ctrl + 滚轮` 调透明度、双击最小化为紧凑胶囊、右键转入编辑器。 |
 | `O` | 触发隔离子进程 OCR，支持词框高亮、点选复制、点击词框直接涂黑脱敏，以及一键切换 `D视觉 / B离线 / A快识`。 |
-| `1`–`9` / `T` / `N` / `V` | 切换矩形、椭圆、箭头、直线、平滑画笔、荧光笔、像素马赛克、GPU 高斯模糊、涂黑脱敏、内联文字、自动步骤序号 `①②③`、对象选择拖拽工具。 |
-| `Ctrl + Z` / `Ctrl + Y` | 非破坏性纯矢量标注栈无限撤销 / 重做；选中已有标注后可拖拽移动或按 `Delete` 删除。 |
-| `Ctrl + C` / `Ctrl + S` / `Ctrl + Shift + S` | 双格式兼容写入剪贴板（PNG + `CF_DIBV5`） / 另存为 / 按默认目录一键快存（可选圆角渐变阴影美化导出）。 |
+| `1`–`9` / `T` / `N` / `V` | 切换矩形、椭圆、箭头、直线、平滑画笔、荧光笔、像素马赛克、局部裁剪 GPU 高斯模糊、涂黑脱敏、**原生中文 IME 内联多行文字**、自动步骤序号 `①②③`、对象选择拖拽工具。 |
+| `Ctrl + Z` / `Ctrl + Y` | 全操作撤销 / 重做（覆盖新增标注、拖拽移动、删除标注，以及编辑器内的裁剪、旋转与翻转）；选中已有标注后可拖拽移动或按 `Delete` 删除。 |
+| `Ctrl + C` / `Ctrl + S` / `Ctrl + Shift + S` | 双格式兼容写入剪贴板（PNG + `CF_DIBV5`） / 另存为 / 毫秒级防重名原子快存（可选圆角渐变阴影美化导出）。 |
 
 ### 命令行参数
 ```powershell
@@ -82,7 +82,7 @@ LiteSnip.exe --capture             # 单次区域 / 窗口截图（完成后立�
 LiteSnip.exe --window              # 智能窗口截图
 LiteSnip.exe --lasso               # 自由套索截图
 LiteSnip.exe --ocr                 # 框选 OCR 提字
-LiteSnip.exe --fullscreen          # 全屏截图并打开编辑器
+LiteSnip.exe --fullscreen          # 全屏截图（遵循立即复制设置：开启时即拷即退，关闭时进入选区工具栏）
 LiteSnip.exe --delay 3             # 延时 N 秒后截图
 LiteSnip.exe --record              # 区域 H.264 MP4 录屏
 LiteSnip.exe --edit [图片路径]     # 打开独立标注编辑器
@@ -105,8 +105,8 @@ LiteSnip.exe --version | --help    # 查看版本或命令行帮助
 | `←` / `→` / `PageUp` / `PageDown` / `Home` / `End` | 同目录图片高速切换（Windows 自然文件名排序，后台压缩字节预取）。 |
 | 滚轮 / `+` / `-` / `0` / `1` / 双击 | 以鼠标光标为中心平滑缩放（放大 ≥ 600% 自动叠加像素网格）；`0` 适应窗口，`1` 100% 原始像素。 |
 | `Q` / `E` / `H` / `V` | 左旋 90° / 右旋 90° / 水平翻转 / 垂直翻转。 |
-| `Ctrl + E` | 展开右侧 **GPU 实时调色与裁剪抽屉**：支持亮度、对比度、曝光、饱和度、色温、高光阴影、锐化、暗角、7 款一键滤镜、比例裁剪与角度拉直；按住 `\` 键实时对比原图。 |
-| `C` | **双图并排同步对比模式**：选择第二张图后同步联动缩放与平移，方便比对细节或画质。 |
+| `Ctrl + E` | 展开右侧 **GPU 实时调色与裁剪抽屉**（支持小窗口滚轮滚动与双击滑块归零）：支持亮度、对比度、曝光、饱和度、色温、色调（Tint）、高光阴影、锐化、暗角、7 款一键滤镜、多比例裁剪（自由 / 1:1 / 16:9 / 4:3 / 3:2）与角度拉直；按住 `\` 键实时对比原图，切图或关闭时自动保护未保存修改。 |
+| `C` | **双图并排同步对比模式**：支持右键菜单或按钮右键自选任意第二张图片（支持位图与 SVG 矢量图），以悬停半屏为中心同步联动缩放与平移。 |
 | `O` | 隔离子进程 OCR 提字（右键菜单可切换默认 D / B / A 引擎）。 |
 | `I` / `F` / `B` | 开关右侧 EXIF 元数据与实时 RGB/亮度直方图面板 / 开关底部虚拟化胶片缩略图条 / 切换透明背景（棋盘格、深色、浅色）。 |
 | `Space` / `,` / `.` | GIF 动图播放/暂停、上一帧/下一帧逐帧步进（支持倍速切换与单帧导出 PNG）。 |
@@ -126,7 +126,7 @@ Lang=zh-Hans-CN
 CleanCjkSpaces=1
 ; 留空时默认读取 <程序目录>\models\ocr
 ModelDir=
-; 示例 1：云端 OpenAI 兼容多模态接口
+; 示例 1：云端 OpenAI 兼容多模态接口（ApiKey 也可留空并通过环境变量 LITE_OCR_API_KEY 注入）
 ApiUrl=https://api.openai.com/v1/chat/completions
 ApiKey=sk-your-api-key
 ApiModel=gpt-4o-mini

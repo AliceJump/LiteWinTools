@@ -1,10 +1,24 @@
-# Generate Win32 .res files containing Per-Monitor V2 Manifest + Fluent Icons (no rc.exe required)
+# Generate Win32 .res files containing Per-Monitor V2 Manifest + Fluent Icons + VS_VERSION_INFO (no rc.exe required)
 param(
     [Parameter(Mandatory=$true)][string]$OutDir
 )
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
+
+$Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$VersionHeader = Join-Path $Root "src\core\Version.h"
+$VerMajor = 0; $VerMinor = 2; $VerPatch = 0; $VerBuild = 0
+$VerStr = "0.2.0"
+if (Test-Path -LiteralPath $VersionHeader) {
+    $vhText = Get-Content -LiteralPath $VersionHeader -Raw -Encoding UTF8
+    if ($vhText -match 'LITEWINTOOLS_VER_MAJOR\s+(\d+)') { $VerMajor = [int]$Matches[1] }
+    if ($vhText -match 'LITEWINTOOLS_VER_MINOR\s+(\d+)') { $VerMinor = [int]$Matches[1] }
+    if ($vhText -match 'LITEWINTOOLS_VER_PATCH\s+(\d+)') { $VerPatch = [int]$Matches[1] }
+    if ($vhText -match 'LITEWINTOOLS_VER_BUILD\s+(\d+)') { $VerBuild = [int]$Matches[1] }
+    if ($vhText -match 'LITEWINTOOLS_VERSION_STR\s+"([^"]+)"') { $VerStr = $Matches[1] }
+}
+$Ver4 = "$VerMajor.$VerMinor.$VerPatch.$VerBuild"
 
 function New-RoundedRectPath([float]$x, [float]$y, [float]$w, [float]$h, [float]$r) {
     $path = [System.Drawing.Drawing2D.GraphicsPath]::new()
@@ -103,6 +117,88 @@ function Render-IconPng([string]$AppKind, [int]$Size) {
     return ,$bytes
 }
 
+function New-VersionNode([string]$Key, [uint16]$Type, [byte[]]$ValueBytes, [uint16]$ValueLenField, [System.Collections.Generic.List[byte[]]]$Children) {
+    $ms = [System.IO.MemoryStream]::new()
+    $bw = [System.IO.BinaryWriter]::new($ms)
+    $bw.Write([uint16]0) # placeholder for wLength
+    $bw.Write([uint16]$ValueLenField)
+    $bw.Write([uint16]$Type)
+    $keyBytes = [System.Text.Encoding]::Unicode.GetBytes($Key + [char]0)
+    $bw.Write($keyBytes)
+    while (($ms.Position % 4) -ne 0) { $bw.Write([byte]0) }
+    if ($ValueBytes -and $ValueBytes.Length -gt 0) {
+        $bw.Write($ValueBytes)
+    }
+    if ($Children -and $Children.Count -gt 0) {
+        foreach ($ch in $Children) {
+            while (($ms.Position % 4) -ne 0) { $bw.Write([byte]0) }
+            $bw.Write([byte[]]$ch)
+        }
+    }
+    [uint16]$totalLen = [uint16]$ms.Length
+    $ms.Position = 0
+    $bw.Write($totalLen)
+    [byte[]]$out = $ms.ToArray()
+    $bw.Dispose()
+    $ms.Dispose()
+    return ,$out
+}
+
+function New-VersionStringNode([string]$Name, [string]$Val) {
+    $valNull = $Val + [char]0
+    [byte[]]$valBytes = [System.Text.Encoding]::Unicode.GetBytes($valNull)
+    [uint16]$wValLen = [uint16]$valNull.Length
+    return ,(New-VersionNode $Name 1 $valBytes $wValLen $null)
+}
+
+function Build-VersionInfoBytes([string]$AppName, [string]$FileDesc) {
+    $ffiMs = [System.IO.MemoryStream]::new()
+    $ffiBw = [System.IO.BinaryWriter]::new($ffiMs)
+    $verMS = ([uint32]$VerMajor -shl 16) -bor ([uint32]$VerMinor)
+    $verLS = ([uint32]$VerPatch -shl 16) -bor ([uint32]$VerBuild)
+    $ffiBw.Write([byte[]]@(0xBD, 0x04, 0xEF, 0xFE)) # dwSignature = 0xFEEF04BD
+    $ffiBw.Write([uint32]0x00010000) # dwStrucVersion
+    $ffiBw.Write([uint32]$verMS)     # dwFileVersionMS
+    $ffiBw.Write([uint32]$verLS)     # dwFileVersionLS
+    $ffiBw.Write([uint32]$verMS)     # dwProductVersionMS
+    $ffiBw.Write([uint32]$verLS)     # dwProductVersionLS
+    $ffiBw.Write([uint32]0x0000003F) # dwFileFlagsMask
+    $ffiBw.Write([uint32]0x00000000) # dwFileFlags
+    $ffiBw.Write([uint32]0x00040004) # dwFileOS = VOS_NT_WINDOWS32
+    $ffiBw.Write([uint32]0x00000001) # dwFileType = VFT_APP
+    $ffiBw.Write([uint32]0x00000000) # dwFileSubtype
+    $ffiBw.Write([uint32]0x00000000) # dwFileDateMS
+    $ffiBw.Write([uint32]0x00000000) # dwFileDateLS
+    [byte[]]$ffiBytes = $ffiMs.ToArray()
+    $ffiBw.Dispose(); $ffiMs.Dispose()
+
+    $strChildren = [System.Collections.Generic.List[byte[]]]::new()
+    $strChildren.Add([byte[]](New-VersionStringNode "CompanyName" "LiteWinTools"))
+    $strChildren.Add([byte[]](New-VersionStringNode "FileDescription" $FileDesc))
+    $strChildren.Add([byte[]](New-VersionStringNode "FileVersion" $VerStr))
+    $strChildren.Add([byte[]](New-VersionStringNode "InternalName" $AppName))
+    $strChildren.Add([byte[]](New-VersionStringNode "LegalCopyright" "Copyright (c) 2026 AliceJump (MIT License)"))
+    $strChildren.Add([byte[]](New-VersionStringNode "OriginalFilename" "$AppName.exe"))
+    $strChildren.Add([byte[]](New-VersionStringNode "ProductName" "LiteWinTools"))
+    $strChildren.Add([byte[]](New-VersionStringNode "ProductVersion" $VerStr))
+
+    [byte[]]$strTable = New-VersionNode "040904B0" 1 @() 0 $strChildren
+    $sfiList = [System.Collections.Generic.List[byte[]]]::new()
+    $sfiList.Add($strTable)
+    [byte[]]$strFileInfo = New-VersionNode "StringFileInfo" 1 @() 0 $sfiList
+
+    [byte[]]$transVal = [byte[]]@(0x09, 0x04, 0xB0, 0x04) # 0x0409, 1200 (UTF-16)
+    [byte[]]$varTranslation = New-VersionNode "Translation" 0 $transVal 4 $null
+    $vfiList = [System.Collections.Generic.List[byte[]]]::new()
+    $vfiList.Add($varTranslation)
+    [byte[]]$varFileInfo = New-VersionNode "VarFileInfo" 1 @() 0 $vfiList
+
+    $rootChildren = [System.Collections.Generic.List[byte[]]]::new()
+    $rootChildren.Add($strFileInfo)
+    $rootChildren.Add($varFileInfo)
+    return ,(New-VersionNode "VS_VERSION_INFO" 0 $ffiBytes ([uint16]$ffiBytes.Length) $rootChildren)
+}
+
 function Write-ResEntry([System.IO.BinaryWriter]$bw, [uint16]$TypeId, [uint16]$NameId, [byte[]]$Data) {
     [uint32]$dataSize = $Data.Length
     [uint32]$headerSize = 32
@@ -120,12 +216,13 @@ function Write-ResEntry([System.IO.BinaryWriter]$bw, [uint16]$TypeId, [uint16]$N
     for ($i = 0; $i -lt $pad; $i++) { $bw.Write([byte]0) }
 }
 
-function Build-AppRes([string]$AppKind, [string]$AppName, [string]$OutPath) {
+function Build-AppRes([string]$AppKind, [string]$AppName, [string]$FileDesc, [string]$OutPath) {
+    $xmlDesc = [System.Security.SecurityElement]::Escape($FileDesc)
     $manifestXml = @"
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="1.0.0.0" processorArchitecture="amd64" name="LiteWinTools.$AppName" type="win32"/>
-  <description>LiteWinTools $AppName</description>
+  <assemblyIdentity version="$Ver4" processorArchitecture="amd64" name="LiteWinTools.$AppName" type="win32"/>
+  <description>$xmlDesc</description>
   <dependency>
     <dependentAssembly>
       <assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/>
@@ -146,6 +243,7 @@ function Build-AppRes([string]$AppKind, [string]$AppName, [string]$OutPath) {
 </assembly>
 "@
     $manifestBytes = [System.Text.Encoding]::UTF8.GetBytes($manifestXml)
+    $versionBytes = Build-VersionInfoBytes $AppName $FileDesc
     $sizes = @(16, 32, 48, 256)
     $pngList = [System.Collections.Generic.List[byte[]]]::new()
     foreach ($s in $sizes) {
@@ -180,10 +278,11 @@ function Build-AppRes([string]$AppKind, [string]$AppName, [string]$OutPath) {
         Write-ResEntry $bw 3 ([uint16]($i + 1)) $pngList[$i]
     }
     Write-ResEntry $bw 14 101 $grpBytes
+    Write-ResEntry $bw 16 1 $versionBytes
     Write-ResEntry $bw 24 1 $manifestBytes
     $bw.Dispose(); $fs.Dispose()
 }
 
-Build-AppRes "snip" "LiteSnip" (Join-Path $OutDir "LiteSnip.res")
-Build-AppRes "photos" "LitePhotos" (Join-Path $OutDir "LitePhotos.res")
-Write-Output "Generated .res files in $OutDir"
+Build-AppRes "snip" "LiteSnip" "LiteSnip - Native Windows 11 Snip, Pin, OCR & Screen Recorder" (Join-Path $OutDir "LiteSnip.res")
+Build-AppRes "photos" "LitePhotos" "LitePhotos - Native Windows 11 Fast Image Viewer & GPU Editor" (Join-Path $OutDir "LitePhotos.res")
+Write-Output "Generated .res files (v$VerStr) in $OutDir"

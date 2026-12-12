@@ -135,50 +135,173 @@ void SkipWs(const std::string& s, size_t& pos) {
     while (pos < s.size() && std::isspace(static_cast<unsigned char>(s[pos]))) ++pos;
 }
 
-// Finds the value start after `"key":` starting from `startPos`, skipping strings accurately
-bool FindJsonKeyValue(const std::string& json, const std::string& key, size_t startPos, size_t& valPos) {
-    size_t i = startPos;
-    while (i < json.size()) {
-        if (json[i] == '"') {
-            size_t strStart = i;
-            std::string parsed;
-            if (!ParseJsonStringAt(json, i, parsed)) return false;
-            SkipWs(json, i);
-            if (i < json.size() && json[i] == ':' && parsed == key) {
-                ++i;
-                SkipWs(json, i);
-                valPos = i;
-                return true;
-            }
-            if (i == strStart) ++i;
-        } else {
-            ++i;
+// Recursive-descent JSON value skipper (RFC 8259 compliant, depth-bounded)
+bool SkipJsonValue(const std::string& json, size_t& pos, int depth = 0) {
+    if (depth > 64) return false;
+    SkipWs(json, pos);
+    if (pos >= json.size()) return false;
+    char c = json[pos];
+    if (c == '"') {
+        std::string dummy;
+        return ParseJsonStringAt(json, pos, dummy);
+    }
+    if (c == '{') {
+        ++pos;
+        SkipWs(json, pos);
+        if (pos < json.size() && json[pos] == '}') { ++pos; return true; }
+        while (pos < json.size()) {
+            SkipWs(json, pos);
+            std::string k;
+            if (!ParseJsonStringAt(json, pos, k)) return false;
+            SkipWs(json, pos);
+            if (pos >= json.size() || json[pos] != ':') return false;
+            ++pos;
+            if (!SkipJsonValue(json, pos, depth + 1)) return false;
+            SkipWs(json, pos);
+            if (pos >= json.size()) return false;
+            if (json[pos] == '}') { ++pos; return true; }
+            if (json[pos] != ',') return false;
+            ++pos;
         }
+        return false;
+    }
+    if (c == '[') {
+        ++pos;
+        SkipWs(json, pos);
+        if (pos < json.size() && json[pos] == ']') { ++pos; return true; }
+        while (pos < json.size()) {
+            if (!SkipJsonValue(json, pos, depth + 1)) return false;
+            SkipWs(json, pos);
+            if (pos >= json.size()) return false;
+            if (json[pos] == ']') { ++pos; return true; }
+            if (json[pos] != ',') return false;
+            ++pos;
+        }
+        return false;
+    }
+    if (json.compare(pos, 4, "true") == 0) { pos += 4; return true; }
+    if (json.compare(pos, 5, "false") == 0) { pos += 5; return true; }
+    if (json.compare(pos, 4, "null") == 0) { pos += 4; return true; }
+    if (c == '-' || (c >= '0' && c <= '9')) {
+        ++pos;
+        while (pos < json.size()) {
+            char n = json[pos];
+            if ((n >= '0' && n <= '9') || n == '.' || n == 'e' || n == 'E' || n == '+' || n == '-') ++pos;
+            else break;
+        }
+        return true;
     }
     return false;
 }
 
-bool ExtractVisionContent(const std::string& json, std::string& outUtf8) {
-    size_t choicesPos = 0;
-    size_t searchFrom = FindJsonKeyValue(json, "choices", 0, choicesPos) ? choicesPos : 0;
-    size_t msgPos = 0;
-    if (FindJsonKeyValue(json, "message", searchFrom, msgPos)) {
-        searchFrom = msgPos;
+// Finds direct top-level member `key` in the JSON object starting at `objPos` (`{`), returning value start pos
+bool FindObjectMember(const std::string& json, size_t objPos, const std::string& key, size_t& outValPos) {
+    size_t pos = objPos;
+    SkipWs(json, pos);
+    if (pos >= json.size() || json[pos] != '{') return false;
+    ++pos;
+    SkipWs(json, pos);
+    if (pos < json.size() && json[pos] == '}') return false;
+    while (pos < json.size()) {
+        SkipWs(json, pos);
+        std::string curKey;
+        if (!ParseJsonStringAt(json, pos, curKey)) return false;
+        SkipWs(json, pos);
+        if (pos >= json.size() || json[pos] != ':') return false;
+        ++pos;
+        SkipWs(json, pos);
+        if (curKey == key) {
+            outValPos = pos;
+            return true;
+        }
+        if (!SkipJsonValue(json, pos)) return false;
+        SkipWs(json, pos);
+        if (pos >= json.size() || json[pos] == '}') return false;
+        if (json[pos] != ',') return false;
+        ++pos;
     }
+    return false;
+}
+
+// Extracts choices[0].message.content (string or multi-part array [{"type":"text","text":"..."}])
+bool ExtractVisionContent(const std::string& json, std::string& outUtf8) {
+    outUtf8.clear();
+    size_t root = 0;
+    SkipWs(json, root);
+    if (root >= json.size() || json[root] != '{') return false;
+
+    size_t choicesPos = 0;
+    size_t msgObjPos = 0;
+    if (FindObjectMember(json, root, "choices", choicesPos) && choicesPos < json.size() && json[choicesPos] == '[') {
+        size_t elemPos = choicesPos + 1;
+        SkipWs(json, elemPos);
+        if (elemPos >= json.size() || json[elemPos] != '{') return false;
+        if (!FindObjectMember(json, elemPos, "message", msgObjPos)) {
+            // Some endpoints return choices[0].text directly
+            size_t txtPos = 0;
+            if (FindObjectMember(json, elemPos, "text", txtPos) && txtPos < json.size() && json[txtPos] == '"') {
+                return ParseJsonStringAt(json, txtPos, outUtf8);
+            }
+            return false;
+        }
+    } else if (!FindObjectMember(json, root, "message", msgObjPos)) {
+        return false;
+    }
+
     size_t contentPos = 0;
-    if (!FindJsonKeyValue(json, "content", searchFrom, contentPos)) {
+    if (!FindObjectMember(json, msgObjPos, "content", contentPos)) {
         return false;
     }
     if (contentPos < json.size() && json[contentPos] == '"') {
         return ParseJsonStringAt(json, contentPos, outUtf8);
     }
     if (contentPos < json.size() && json[contentPos] == '[') {
-        size_t textPos = 0;
-        if (FindJsonKeyValue(json, "text", contentPos, textPos) && textPos < json.size() && json[textPos] == '"') {
-            return ParseJsonStringAt(json, textPos, outUtf8);
+        size_t pos = contentPos + 1;
+        SkipWs(json, pos);
+        bool anyPart = false;
+        while (pos < json.size() && json[pos] != ']') {
+            if (json[pos] == '{') {
+                size_t textPos = 0;
+                if (FindObjectMember(json, pos, "text", textPos) && textPos < json.size() && json[textPos] == '"') {
+                    std::string part;
+                    if (ParseJsonStringAt(json, textPos, part)) {
+                        if (anyPart && !outUtf8.empty() && !part.empty() && outUtf8.back() != '\n' && part.front() != '\n') {
+                            outUtf8.push_back('\n');
+                        }
+                        outUtf8 += part;
+                        anyPart = true;
+                    }
+                }
+            } else if (json[pos] == '"') {
+                std::string part;
+                size_t p2 = pos;
+                if (ParseJsonStringAt(json, p2, part)) {
+                    outUtf8 += part;
+                    anyPart = true;
+                }
+            }
+            if (!SkipJsonValue(json, pos)) break;
+            SkipWs(json, pos);
+            if (pos < json.size() && json[pos] == ',') {
+                ++pos;
+                SkipWs(json, pos);
+            }
         }
+        return anyPart;
     }
     return false;
+}
+
+std::wstring SanitizeHeaderToken(std::wstring s) {
+    std::wstring out;
+    out.reserve(s.size());
+    for (wchar_t ch : s) {
+        if (ch == L'\r' || ch == L'\n') continue;
+        out.push_back(ch);
+    }
+    while (!out.empty() && (out.front() == L' ' || out.front() == L'\t')) out.erase(out.begin());
+    while (!out.empty() && (out.back() == L' ' || out.back() == L'\t')) out.pop_back();
+    return out;
 }
 
 std::wstring TrimOuterCodeFence(std::wstring text) {
@@ -253,7 +376,7 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
             }
         }
     }
-    work.premultiplied = true;
+    work.premultiplied = false; // opaque pixels: straight == premul, avoids extra copy in EncodePngToMemory
 
     int maxSide = std::max(work.width, work.height);
     if (maxSide > 2048) {
@@ -286,7 +409,8 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     body += "{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64," + b64 + "\"}}";
     body += "]}]}";
 
-    // Parse URL
+    // Parse URL (normalize trailing /v1 -> /v1/chat/completions for convenience)
+    std::wstring apiUrl = SanitizeHeaderToken(opts.apiUrl);
     URL_COMPONENTSW uc{};
     uc.dwStructSize = sizeof(uc);
     wchar_t hostBuf[256]{};
@@ -295,8 +419,9 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     uc.dwHostNameLength = 256;
     uc.lpszUrlPath = pathBuf;
     uc.dwUrlPathLength = 2048;
-    if (!WinHttpCrackUrl(opts.apiUrl.c_str(), static_cast<DWORD>(opts.apiUrl.size()), 0, &uc)) {
-        res.errorMessage = L"Tier D ApiUrl 格式无效: " + opts.apiUrl;
+    if (!WinHttpCrackUrl(apiUrl.c_str(), static_cast<DWORD>(apiUrl.size()), 0, &uc) ||
+        (uc.nScheme != INTERNET_SCHEME_HTTP && uc.nScheme != INTERNET_SCHEME_HTTPS)) {
+        res.errorMessage = L"Tier D ApiUrl 格式无效 (仅支持 http/https): " + apiUrl;
         return res;
     }
 
@@ -317,8 +442,11 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     }
 
     DWORD reqFlags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
-    const wchar_t* pathPtr = (pathBuf[0] != L'\0') ? pathBuf : L"/v1/chat/completions";
-    WinHttpCloseGuard hReq{ WinHttpOpenRequest(hConnect.h, L"POST", pathPtr, nullptr,
+    std::wstring reqPath = (pathBuf[0] != L'\0') ? std::wstring(pathBuf) : std::wstring(L"/v1/chat/completions");
+    if (reqPath == L"/" || reqPath.empty()) reqPath = L"/v1/chat/completions";
+    else if (reqPath == L"/v1" || reqPath == L"/v1/") reqPath = L"/v1/chat/completions";
+
+    WinHttpCloseGuard hReq{ WinHttpOpenRequest(hConnect.h, L"POST", reqPath.c_str(), nullptr,
                                                WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, reqFlags) };
     if (!hReq.h) {
         res.errorMessage = L"WinHttpOpenRequest 失败";
@@ -326,8 +454,9 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     }
 
     std::wstring headers = L"Content-Type: application/json\r\n";
-    if (!opts.apiKey.empty()) {
-        headers += L"Authorization: Bearer " + opts.apiKey + L"\r\n";
+    std::wstring cleanKey = SanitizeHeaderToken(opts.apiKey);
+    if (!cleanKey.empty()) {
+        headers += L"Authorization: Bearer " + cleanKey + L"\r\n";
     }
     WinHttpAddRequestHeaders(hReq.h, headers.c_str(), static_cast<DWORD>(headers.size()), WINHTTP_ADDREQ_FLAG_ADD);
 
@@ -350,15 +479,22 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     WinHttpQueryHeaders(hReq.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                         nullptr, &statusCode, &statusSz, WINHTTP_NO_HEADER_INDEX);
 
+    constexpr size_t kMaxRespBytes = 4 * 1024 * 1024; // 4 MB safety cap
     std::string respUtf8;
     for (;;) {
         DWORD avail = 0;
         if (!WinHttpQueryDataAvailable(hReq.h, &avail) || avail == 0) break;
+        if (respUtf8.size() >= kMaxRespBytes) {
+            res.errorMessage = L"视觉 API 响应体超过 4 MB 上限";
+            return res;
+        }
+        DWORD toRead = static_cast<DWORD>(std::min<size_t>(avail, kMaxRespBytes - respUtf8.size()));
         size_t oldSz = respUtf8.size();
-        respUtf8.resize(oldSz + avail);
+        respUtf8.resize(oldSz + toRead);
         DWORD readBytes = 0;
-        if (!WinHttpReadData(hReq.h, respUtf8.data() + oldSz, avail, &readBytes)) break;
+        if (!WinHttpReadData(hReq.h, respUtf8.data() + oldSz, toRead, &readBytes)) break;
         respUtf8.resize(oldSz + readBytes);
+        if (readBytes == 0) break;
     }
 
     if (statusCode < 200 || statusCode >= 300) {
@@ -377,6 +513,7 @@ OcrResult OcrVisionApi::Recognize(const PixelBuffer& img, const OcrOptions& opts
     std::wstring cleanW = NormalizeCrLf(TrimOuterCodeFence(Utf8ToWide(contentUtf8)));
     res.fullText = cleanW;
     res.languageUsed = opts.apiModel.empty() ? L"vision-api" : opts.apiModel;
+    res.hasAccurateBounds = false; // Vision LLMs return plain text without pixel word boxes
     res.success = true;
 
     // Build proportional OcrLine bounds for overlay/editor visualization

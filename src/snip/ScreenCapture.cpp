@@ -249,4 +249,75 @@ std::vector<WindowSnapRect> ScreenCapture::EnumVisibleWindows(HWND excludeHwnd) 
     return ctx.list;
 }
 
+bool GdiRectCapturer::Initialize(const RECT& screenRect) {
+    Reset();
+    int w = screenRect.right - screenRect.left;
+    int h = screenRect.bottom - screenRect.top;
+    if (w <= 0 || h <= 0) return false;
+
+    hdcScreen_ = GetDC(nullptr);
+    if (!hdcScreen_) return false;
+    hdcMem_ = CreateCompatibleDC(hdcScreen_);
+    if (!hdcMem_) { Reset(); return false; }
+
+    BITMAPINFO bmi{};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h; // top-down
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    hBmp_ = CreateDIBSection(hdcScreen_, &bmi, DIB_RGB_COLORS, &bits_, nullptr, 0);
+    if (!hBmp_ || !bits_) { Reset(); return false; }
+
+    oldObj_ = SelectObject(hdcMem_, hBmp_);
+    rect_ = screenRect;
+    width_ = w;
+    height_ = h;
+    return true;
+}
+
+bool GdiRectCapturer::Capture(PixelBuffer& reuseBuf, bool includeCursor) {
+    if (!hdcMem_ || !hdcScreen_ || !bits_ || width_ <= 0 || height_ <= 0) return false;
+    BOOL ok = BitBlt(hdcMem_, 0, 0, width_, height_, hdcScreen_, rect_.left, rect_.top, SRCCOPY | CAPTUREBLT);
+    if (!ok) return false;
+
+    if (includeCursor) {
+        CURSORINFO ci{};
+        ci.cbSize = sizeof(ci);
+        if (GetCursorInfo(&ci) && (ci.flags & CURSOR_SHOWING) && ci.hCursor) {
+            ICONINFO ii{};
+            if (GetIconInfo(ci.hCursor, &ii)) {
+                int cx = ci.ptScreenPos.x - rect_.left - static_cast<int>(ii.xHotspot);
+                int cy = ci.ptScreenPos.y - rect_.top - static_cast<int>(ii.yHotspot);
+                DrawIconEx(hdcMem_, cx, cy, ci.hCursor, 0, 0, 0, nullptr, DI_NORMAL);
+                if (ii.hbmMask) DeleteObject(ii.hbmMask);
+                if (ii.hbmColor) DeleteObject(ii.hbmColor);
+            }
+        }
+    }
+
+    if (reuseBuf.width != width_ || reuseBuf.height != height_ || !reuseBuf.Valid()) {
+        reuseBuf.Allocate(width_, height_, true);
+    }
+    if (!reuseBuf.Valid()) return false;
+    std::memcpy(reuseBuf.pixels.data(), bits_, static_cast<size_t>(width_) * static_cast<size_t>(height_) * 4);
+    reuseBuf.EnsureOpaqueAlpha();
+    return true;
+}
+
+void GdiRectCapturer::Reset() {
+    if (hdcMem_ && oldObj_) SelectObject(hdcMem_, oldObj_);
+    if (hBmp_) DeleteObject(hBmp_);
+    if (hdcMem_) DeleteDC(hdcMem_);
+    if (hdcScreen_) ReleaseDC(nullptr, hdcScreen_);
+    hdcScreen_ = nullptr;
+    hdcMem_ = nullptr;
+    hBmp_ = nullptr;
+    oldObj_ = nullptr;
+    bits_ = nullptr;
+    width_ = height_ = 0;
+}
+
 } // namespace lite

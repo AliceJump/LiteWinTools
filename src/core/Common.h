@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <shellapi.h>
 #include <unknwn.h>
 #include <cstdint>
 #include <cmath>
@@ -159,9 +160,17 @@ struct PixelBuffer {
     bool premultiplied = false;
     std::vector<uint8_t> pixels; // BGRA byte order
 
-    bool Valid() const noexcept { return width > 0 && height > 0 && static_cast<int>(pixels.size()) >= height * stride; }
+    bool Valid() const noexcept {
+        if (width <= 0 || height <= 0 || stride < width * 4) return false;
+        uint64_t need = static_cast<uint64_t>(height) * static_cast<uint64_t>(stride);
+        return need > 0 && pixels.size() >= static_cast<size_t>(need);
+    }
 
     void Allocate(int w, int h, bool premul = false) {
+        if (w <= 0 || h <= 0 || static_cast<uint64_t>(w) * static_cast<uint64_t>(h) > 268435456ULL) {
+            Clear();
+            return;
+        }
         width = w;
         height = h;
         stride = w * 4;
@@ -288,22 +297,81 @@ inline std::wstring GetExeDir() {
     return (pos == std::wstring::npos) ? L"." : p.substr(0, pos);
 }
 
+inline std::wstring GetEnvVarWide(const wchar_t* name) {
+    if (!name || !*name) return {};
+    DWORD need = GetEnvironmentVariableW(name, nullptr, 0);
+    if (need == 0) return {};
+    std::wstring buf(need, L'\0');
+    DWORD got = GetEnvironmentVariableW(name, buf.data(), need);
+    if (got == 0 || got >= need) return {};
+    buf.resize(got);
+    return buf;
+}
+
+inline std::wstring ExpandEnvStringsWide(const std::wstring& input) {
+    if (input.empty()) return {};
+    DWORD need = ExpandEnvironmentStringsW(input.c_str(), nullptr, 0);
+    if (need == 0) return input;
+    std::wstring buf(need, L'\0');
+    DWORD got = ExpandEnvironmentStringsW(input.c_str(), buf.data(), need);
+    if (got == 0 || got > need) return input;
+    buf.resize(got > 0 ? got - 1 : 0);
+    return buf;
+}
+
 inline std::wstring GetLocalAppDataDir() {
-    wchar_t buf[MAX_PATH]{};
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
-    std::wstring dir = (n > 0 && n < MAX_PATH) ? std::wstring(buf) : GetExeDir();
+    std::wstring dir = GetEnvVarWide(L"LOCALAPPDATA");
+    if (dir.empty()) dir = GetExeDir();
     dir += L"\\LiteWinTools";
     CreateDirectoryW(dir.c_str(), nullptr);
     return dir;
 }
 
+inline std::wstring ReadUserShellFolder(const wchar_t* valueName) {
+    DWORD cb = 0;
+    DWORD type = 0;
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+            valueName, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            &type, nullptr, &cb) != ERROR_SUCCESS || cb < sizeof(wchar_t)) {
+        return {};
+    }
+    std::wstring raw(cb / sizeof(wchar_t), L'\0');
+    if (RegGetValueW(
+            HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders",
+            valueName, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            &type, raw.data(), &cb) != ERROR_SUCCESS) {
+        return {};
+    }
+    while (!raw.empty() && raw.back() == L'\0') raw.pop_back();
+    if (raw.empty()) return {};
+    return ExpandEnvStringsWide(raw);
+}
+
 inline std::wstring GetDefaultScreenshotsDir() {
-    wchar_t buf[MAX_PATH]{};
-    DWORD n = GetEnvironmentVariableW(L"USERPROFILE", buf, MAX_PATH);
-    std::wstring dir = (n > 0 && n < MAX_PATH) ? (std::wstring(buf) + L"\\Pictures\\Screenshots") : GetExeDir();
-    CreateDirectoryW((std::wstring(buf) + L"\\Pictures").c_str(), nullptr);
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
+    // Prefer real Windows Screenshots folder (respects OneDrive / relocated shell folders) without loading ole32.dll
+    std::wstring shots = ReadUserShellFolder(L"{B7BEDE81-DF94-4682-A7D8-57A52620B86F}");
+    if (!shots.empty()) {
+        CreateDirectoryW(shots.c_str(), nullptr);
+        return shots;
+    }
+    std::wstring pics = ReadUserShellFolder(L"My Pictures");
+    if (!pics.empty()) {
+        CreateDirectoryW(pics.c_str(), nullptr);
+        std::wstring dir = pics + L"\\Screenshots";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir;
+    }
+    std::wstring profile = GetEnvVarWide(L"USERPROFILE");
+    if (!profile.empty()) {
+        CreateDirectoryW((profile + L"\\Pictures").c_str(), nullptr);
+        std::wstring dir = profile + L"\\Pictures\\Screenshots";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        return dir;
+    }
+    return GetExeDir();
 }
 
 inline std::wstring FormatCurrentTimestampForFilename() {
@@ -313,6 +381,50 @@ inline std::wstring FormatCurrentTimestampForFilename() {
     swprintf_s(buf, L"%04u%02u%02u_%02u%02u%02u",
         st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
     return buf;
+}
+
+inline std::wstring MakeUniqueFilePath(const std::wstring& dir, const std::wstring& prefix, const std::wstring& extNoDot) {
+    std::wstring cleanDir = dir;
+    while (!cleanDir.empty() && (cleanDir.back() == L'\\' || cleanDir.back() == L'/')) cleanDir.pop_back();
+    std::wstring cleanExt = extNoDot;
+    if (!cleanExt.empty() && cleanExt.front() == L'.') cleanExt.erase(0, 1);
+    if (cleanExt.empty()) cleanExt = L"png";
+
+    std::wstring ts = FormatCurrentTimestampForFilename();
+    std::wstring base = cleanDir + L"\\" + prefix + L"_" + ts;
+    std::wstring candidate = base + L"." + cleanExt;
+    if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return candidate;
+    }
+    for (int i = 1; i <= 999; ++i) {
+        wchar_t suffix[16]{};
+        swprintf_s(suffix, L"_%02d", i);
+        candidate = base + suffix + L"." + cleanExt;
+        if (GetFileAttributesW(candidate.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            return candidate;
+        }
+    }
+    return base + L"_" + std::to_wstring(GetTickCount64() % 100000ULL) + L"." + cleanExt;
+}
+
+inline std::wstring QueryDropFirstFile(HDROP hDrop) {
+    UINT need = DragQueryFileW(hDrop, 0, nullptr, 0);
+    if (need == 0) return {};
+    std::wstring path(static_cast<size_t>(need) + 1, L'\0');
+    UINT got = DragQueryFileW(hDrop, 0, path.data(), need + 1);
+    path.resize(got);
+    return path;
+}
+
+inline std::wstring EnsureFileExtension(std::wstring path, const wchar_t* desiredExtNoDot) {
+    if (path.empty() || !desiredExtNoDot || !*desiredExtNoDot) return path;
+    auto slash = path.find_last_of(L"\\/");
+    auto dot = path.find_last_of(L'.');
+    if (dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash)) {
+        path += L".";
+        path += desiredExtNoDot;
+    }
+    return path;
 }
 
 template <typename T>

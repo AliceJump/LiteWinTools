@@ -6,8 +6,9 @@ namespace lite {
 
 namespace {
 std::wstring ReadStr(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, const wchar_t* def) {
-    wchar_t buf[2048]{};
-    GetPrivateProfileStringW(sec, key, def, buf, 2048, ini.c_str());
+    std::wstring buf(4096, L'\0');
+    DWORD got = GetPrivateProfileStringW(sec, key, def, buf.data(), static_cast<DWORD>(buf.size()), ini.c_str());
+    buf.resize(got);
     return buf;
 }
 int ReadInt(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, int def) {
@@ -41,6 +42,7 @@ SnipSettings SettingsStore::LoadSnip() {
     s.recordFps = Clamp(ReadInt(ini, L"LiteSnip", L"RecordFps", 30), 10, 60);
     s.recordCursor = ReadInt(ini, L"LiteSnip", L"RecordCursor", 1) != 0;
     s.hijackSystemHotkeys = ReadInt(ini, L"LiteSnip", L"HijackSystemHotkeys", 1) != 0;
+    s.origPrintScreenSnip = Clamp(ReadInt(ini, L"LiteSnip", L"OrigPrintScreenSnip", -1), -1, 2);
     s.hkRegionMod = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkRegionMod", MOD_ALT));
     s.hkRegionVk = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkRegionVk", 'A'));
     s.hkFullMod = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkFullMod", MOD_ALT));
@@ -51,7 +53,7 @@ SnipSettings SettingsStore::LoadSnip() {
     s.hkRecordVk = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkRecordVk", 'R'));
     s.hkOcrMod = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkOcrMod", MOD_ALT));
     s.hkOcrVk = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkOcrVk", 'O'));
-    s.ocrLang = ReadStr(ini, L"LiteSnip", L"OcrLang", L"zh-Hans-CN");
+    s.ocrLang = ReadStr(ini, L"LiteSnip", L"OcrLang", L"");
     return s;
 }
 
@@ -68,6 +70,7 @@ void SettingsStore::SaveSnip(const SnipSettings& s) {
     WriteInt(ini, L"LiteSnip", L"RecordFps", s.recordFps);
     WriteInt(ini, L"LiteSnip", L"RecordCursor", s.recordCursor ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"HijackSystemHotkeys", s.hijackSystemHotkeys ? 1 : 0);
+    WriteInt(ini, L"LiteSnip", L"OrigPrintScreenSnip", s.origPrintScreenSnip);
     WriteInt(ini, L"LiteSnip", L"HkRegionMod", static_cast<int>(s.hkRegionMod));
     WriteInt(ini, L"LiteSnip", L"HkRegionVk", static_cast<int>(s.hkRegionVk));
     WriteInt(ini, L"LiteSnip", L"HkFullMod", static_cast<int>(s.hkFullMod));
@@ -78,7 +81,7 @@ void SettingsStore::SaveSnip(const SnipSettings& s) {
     WriteInt(ini, L"LiteSnip", L"HkRecordVk", static_cast<int>(s.hkRecordVk));
     WriteInt(ini, L"LiteSnip", L"HkOcrMod", static_cast<int>(s.hkOcrMod));
     WriteInt(ini, L"LiteSnip", L"HkOcrVk", static_cast<int>(s.hkOcrVk));
-    WriteStr(ini, L"LiteSnip", L"OcrLang", s.ocrLang);
+    if (!s.ocrLang.empty()) WriteStr(ini, L"LiteSnip", L"OcrLang", s.ocrLang);
 }
 
 PhotosSettings SettingsStore::LoadPhotos() {
@@ -91,7 +94,7 @@ PhotosSettings SettingsStore::LoadPhotos() {
     s.slideshowIntervalMs = Clamp(ReadInt(ini, L"LitePhotos", L"SlideshowIntervalMs", 3000), 1000, 30000);
     s.pixelGridWhenZoomed = ReadInt(ini, L"LitePhotos", L"PixelGrid", 1) != 0;
     s.jpegSaveQuality = Clamp(ReadInt(ini, L"LitePhotos", L"JpegQuality", 92), 10, 100);
-    s.ocrLang = ReadStr(ini, L"LitePhotos", L"OcrLang", L"zh-Hans-CN");
+    s.ocrLang = ReadStr(ini, L"LitePhotos", L"OcrLang", L"");
     return s;
 }
 
@@ -104,7 +107,7 @@ void SettingsStore::SavePhotos(const PhotosSettings& s) {
     WriteInt(ini, L"LitePhotos", L"SlideshowIntervalMs", s.slideshowIntervalMs);
     WriteInt(ini, L"LitePhotos", L"PixelGrid", s.pixelGridWhenZoomed ? 1 : 0);
     WriteInt(ini, L"LitePhotos", L"JpegQuality", s.jpegSaveQuality);
-    WriteStr(ini, L"LitePhotos", L"OcrLang", s.ocrLang);
+    if (!s.ocrLang.empty()) WriteStr(ini, L"LitePhotos", L"OcrLang", s.ocrLang);
 }
 
 OcrConfig SettingsStore::LoadOcr() {
@@ -118,6 +121,9 @@ OcrConfig SettingsStore::LoadOcr() {
     c.modelDir = ReadStr(ini, L"Ocr", L"ModelDir", L"");
     c.apiUrl = ReadStr(ini, L"Ocr", L"ApiUrl", L"");
     c.apiKey = ReadStr(ini, L"Ocr", L"ApiKey", L"");
+    if (c.apiKey.empty()) {
+        c.apiKey = GetEnvVarWide(L"LITE_OCR_API_KEY");
+    }
     c.apiModel = ReadStr(ini, L"Ocr", L"ApiModel", L"gpt-4o-mini");
     if (c.apiModel.empty()) c.apiModel = L"gpt-4o-mini";
     std::wstring prompt = ReadStr(ini, L"Ocr", L"ApiPrompt", c.apiPrompt.c_str());

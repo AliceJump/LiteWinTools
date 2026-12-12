@@ -9,6 +9,7 @@ namespace lite {
 
 namespace {
 constexpr wchar_t kOcrPopupClass[] = L"LiteSnip_OcrPopupWindow";
+constexpr UINT WM_APP_OCR_DONE = WM_APP + 31;
 int g_ocrPopupCount = 0;
 
 enum PopupCmd {
@@ -42,6 +43,37 @@ void OcrPopupWindow::ApplyThemeBrushes() {
     if (editBrush_) DeleteObject(editBrush_);
     bgBrush_ = CreateSolidBrush(dark_ ? RGB(30, 32, 38) : RGB(246, 247, 250));
     editBrush_ = CreateSolidBrush(dark_ ? RGB(22, 24, 29) : RGB(255, 255, 255));
+}
+
+void OcrPopupWindow::RecreateFonts(float dpi) {
+    if (uiFont_) DeleteObject(uiFont_);
+    if (monoFont_) DeleteObject(monoFont_);
+    uiFont_ = CreateFontW(-DipToPx(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Segoe UI");
+    monoFont_ = CreateFontW(-DipToPx(15, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
+        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    HWND uiCtrls[] = { btnTierA_, btnTierB_, btnTierD_, btnCopy_, btnMerge_, btnConfig_, btnClose_, statusHwnd_ };
+    for (HWND h : uiCtrls) {
+        if (h) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+    }
+    if (editHwnd_) SendMessageW(editHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+}
+
+void OcrPopupWindow::SetButtonsEnabled(bool enabled) {
+    BOOL en = enabled ? TRUE : FALSE;
+    if (btnTierA_) EnableWindow(btnTierA_, en);
+    if (btnTierB_) EnableWindow(btnTierB_, en);
+    if (btnTierD_) EnableWindow(btnTierD_, en);
+}
+
+void OcrPopupWindow::CancelOcrWorker() {
+    ocrCancel_.store(true);
+    if (ocrThread_.joinable()) {
+        ocrThread_.join();
+    }
+    ocrCancel_.store(false);
 }
 
 bool OcrPopupWindow::Init(HINSTANCE hInst, PixelBuffer image, std::function<void()> onClosed) {
@@ -78,19 +110,13 @@ bool OcrPopupWindow::Init(HINSTANCE hInst, PixelBuffer image, std::function<void
     if (!hwnd_) return false;
 
     ApplyWin11WindowStyle(hwnd_, dark_, false, true);
-
-    uiFont_ = CreateFontW(-DipToPx(13, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Segoe UI");
-    monoFont_ = CreateFontW(-DipToPx(15, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
-        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH, L"Microsoft YaHei UI");
+    dpi = GetWindowDpiScale(hwnd_);
 
     auto mkBtn = [&](int id, const wchar_t* text) -> HWND {
         HWND b = CreateWindowExW(0, L"BUTTON", text,
             WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
             0, 0, 80, 28, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)), hInst, nullptr);
-        SendMessageW(b, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+        ApplyDarkControlTheme(b, dark_);
         return b;
     };
 
@@ -106,7 +132,7 @@ bool OcrPopupWindow::Init(HINSTANCE hInst, PixelBuffer image, std::function<void
         WS_EX_CLIENTEDGE, L"EDIT", L"正在隔离进程识别中...",
         WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         0, 0, 100, 100, hwnd_, reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_EDIT_TEXT)), hInst, nullptr);
-    SendMessageW(editHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(monoFont_), TRUE);
+    ApplyDarkControlTheme(editHwnd_, dark_);
     SendMessageW(editHwnd_, EM_SETLIMITTEXT, 0, 0);
     SetWindowLongPtrW(editHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
     origEditProc_ = reinterpret_cast<WNDPROC>(
@@ -116,14 +142,15 @@ bool OcrPopupWindow::Init(HINSTANCE hInst, PixelBuffer image, std::function<void
         0, L"STATIC", L"准备中...",
         WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX,
         0, 0, 100, 22, hwnd_, nullptr, hInst, nullptr);
-    SendMessageW(statusHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(uiFont_), TRUE);
+
+    RecreateFonts(dpi);
 
     ++g_ocrPopupCount;
     LayoutControls();
     ShowWindow(hwnd_, SW_SHOW);
     UpdateWindow(hwnd_);
 
-    // Run default configured OCR tier immediately (Auto => A->B->D progressive)
+    // Run default configured OCR tier asynchronously (Auto => D->B->A fallback)
     auto cfg = SettingsStore::LoadOcr();
     RunTier(cfg.defaultTier);
     SetFocus(editHwnd_);
@@ -167,32 +194,51 @@ void OcrPopupWindow::LayoutControls() {
 
 void OcrPopupWindow::RunTier(OcrTier tier) {
     if (!image_.Valid()) return;
+    CancelOcrWorker();
+
+    SetButtonsEnabled(false);
     SetWindowTextW(statusHwnd_, (L"正在隔离进程执行 [" + OcrEngine::TierShortName(tier) + L"] 识别...").c_str());
-    UpdateWindow(hwnd_);
 
     OcrOptions opts = OcrOptions::FromConfig(SettingsStore::LoadOcr());
     opts.tier = tier;
-    lastResult_ = OcrEngine::RecognizeIsolated(image_, opts);
-    UpdateUiFromResult();
+    uint64_t seq = ++ocrJobSeq_;
+    HWND targetHwnd = hwnd_;
+
+    ocrThread_ = std::thread([this, opts, seq, targetHwnd]() {
+        OcrResult res = OcrEngine::RecognizeIsolated(image_, opts, &ocrCancel_);
+        if (ocrCancel_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            pendingResult_ = std::move(res);
+            pendingSeq_ = seq;
+        }
+        PostMessageW(targetHwnd, WM_APP_OCR_DONE, 0, 0);
+    });
 }
 
 void OcrPopupWindow::UpdateUiFromResult() {
+    SetButtonsEnabled(true);
     if (lastResult_.success) {
         if (lastResult_.fullText.empty()) {
             SetWindowTextW(editHwnd_, L"");
-            SetWindowTextW(statusHwnd_,
-                (lastResult_.engineName + L" | 耗时 " + std::to_wstring(lastResult_.elapsedMs) +
-                 L" ms | 未检测到文字（可点击上方 D / B / A 切换引擎重试）").c_str());
+            std::wstring msg = lastResult_.engineName + L" | 耗时 " + std::to_wstring(lastResult_.elapsedMs) +
+                L" ms | 未检测到文字（可点击上方 D / B / A 切换引擎重试）";
+            if (!lastResult_.fallbackNote.empty()) msg += L" | " + lastResult_.fallbackNote;
+            SetWindowTextW(statusHwnd_, msg.c_str());
         } else {
             SetWindowTextW(editHwnd_, lastResult_.fullText.c_str());
             ClipboardUtil::CopyText(lastResult_.fullText, hwnd_);
             wchar_t st[256]{};
-            swprintf_s(st, L"%s (%s) | 耗时 %u ms | 共 %zu 字 | 已自动复制到剪贴板 | 子进程零残留",
+            swprintf_s(st, L"%s (%s) | 耗时 %u ms | 共 %zu 字 | 已自动复制",
                 lastResult_.engineName.c_str(),
                 lastResult_.languageUsed.empty() ? L"default" : lastResult_.languageUsed.c_str(),
                 lastResult_.elapsedMs,
                 lastResult_.fullText.size());
-            SetWindowTextW(statusHwnd_, st);
+            std::wstring fullSt = st;
+            if (!lastResult_.fallbackNote.empty()) {
+                fullSt += L" | " + lastResult_.fallbackNote;
+            }
+            SetWindowTextW(statusHwnd_, fullSt.c_str());
         }
     } else {
         SetWindowTextW(editHwnd_, lastResult_.errorMessage.c_str());
@@ -265,6 +311,41 @@ LRESULT CALLBACK OcrPopupWindow::WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
 
 LRESULT OcrPopupWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_APP_OCR_DONE: {
+        bool valid = false;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            if (pendingSeq_ == ocrJobSeq_) {
+                lastResult_ = std::move(pendingResult_);
+                valid = true;
+            }
+        }
+        if (valid) UpdateUiFromResult();
+        return 0;
+    }
+
+    case WM_DPICHANGED: {
+        const auto* rc = reinterpret_cast<const RECT*>(lp);
+        if (rc) {
+            SetWindowPos(hwnd_, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        RecreateFonts(GetWindowDpiScale(hwnd_));
+        LayoutControls();
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE: {
+        RefreshThemeCache();
+        ApplyThemeBrushes();
+        ApplyWin11WindowStyle(hwnd_, dark_, false, true);
+        HWND ctrls[] = { btnTierA_, btnTierB_, btnTierD_, btnCopy_, btnMerge_, btnConfig_, btnClose_, editHwnd_ };
+        for (HWND h : ctrls) ApplyDarkControlTheme(h, dark_);
+        InvalidateRect(hwnd_, nullptr, TRUE);
+        return 0;
+    }
+
     case WM_SIZE:
         LayoutControls();
         return 0;
@@ -333,6 +414,7 @@ LRESULT OcrPopupWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_DESTROY:
+        CancelOcrWorker();
         if (editHwnd_ && origEditProc_) {
             SetWindowLongPtrW(editHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origEditProc_));
             origEditProc_ = nullptr;

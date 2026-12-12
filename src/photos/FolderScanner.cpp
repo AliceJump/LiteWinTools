@@ -180,7 +180,24 @@ void FolderScanner::SchedulePrefetchNext(int idx) {
 std::shared_ptr<DecodedImage> FolderScanner::LoadIndex(int idx, int maxDimForHuge) {
     const FolderEntry* e = EntryAt(idx);
     if (!e) return nullptr;
+
+    std::vector<uint8_t> memBytes;
+    {
+        std::lock_guard<std::mutex> lk(mutex_);
+        if (prefetchedPath_ == e->path && !prefetchedBytes_.empty()) {
+            memBytes = std::move(prefetchedBytes_);
+            prefetchedBytes_.clear();
+            prefetchedBytes_.shrink_to_fit();
+            prefetchedPath_.clear();
+        }
+    }
+
     auto img = std::make_shared<DecodedImage>();
+    if (!memBytes.empty()) {
+        if (ImageCodec::LoadImageFromMemory(memBytes.data(), memBytes.size(), e->path, *img, maxDimForHuge, true)) {
+            return img;
+        }
+    }
     if (!ImageCodec::LoadImageFile(e->path, *img, maxDimForHuge, true)) return nullptr;
     return img;
 }

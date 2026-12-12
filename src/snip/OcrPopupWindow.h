@@ -2,7 +2,10 @@
 
 #include "core/Common.h"
 #include "core/OcrEngine.h"
+#include <atomic>
 #include <functional>
+#include <mutex>
+#include <thread>
 
 namespace lite {
 
@@ -17,6 +20,9 @@ private:
 
     bool Init(HINSTANCE hInst, PixelBuffer image, std::function<void()> onClosed);
     void LayoutControls();
+    void RecreateFonts(float dpi);
+    void SetButtonsEnabled(bool enabled);
+    void CancelOcrWorker();
     void RunTier(OcrTier tier);
     void UpdateUiFromResult();
     void ApplyThemeBrushes();
@@ -48,6 +54,13 @@ private:
     PixelBuffer image_;
     OcrResult lastResult_;
     std::function<void()> onClosed_;
+
+    std::atomic<bool> ocrCancel_{ false };
+    uint64_t ocrJobSeq_ = 0;
+    std::mutex ocrMutex_;
+    OcrResult pendingResult_;
+    uint64_t pendingSeq_ = 0;
+    std::thread ocrThread_;
 };
 
 } // namespace lite

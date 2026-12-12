@@ -3,6 +3,7 @@ name: Windows Build & Self-Test
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
 
@@ -23,14 +24,9 @@ jobs:
         run: |
           ./build.ps1 -Target All -Config Release -Rebuild
 
-      - name: Verify CLI & Headless Self-Tests
+      - name: Verify CLI, Tray Isolation, Mock Tier-D Fallback & Headless Self-Tests
         shell: pwsh
         run: |
           ./build/bin/LiteSnip.exe --version
           ./build/bin/LitePhotos.exe --version
-          $p1 = Start-Process -FilePath ./build/bin/LiteSnip.exe -ArgumentList "--selftest `"$PWD/build/ci_snip`"" -PassThru -Wait
-          Get-Content ./build/ci_snip/litesnip_selftest.txt
-          if ($p1.ExitCode -ne 0) { throw "LiteSnip --selftest failed ($($p1.ExitCode))" }
-          $p2 = Start-Process -FilePath ./build/bin/LitePhotos.exe -ArgumentList "--selftest `"$PWD/build/ci_photos`"" -PassThru -Wait
-          Get-Content ./build/ci_photos/litephotos_selftest.txt
-          if ($p2.ExitCode -ne 0) { throw "LitePhotos --selftest failed ($($p2.ExitCode))" }
+          ./tests/verify_suite.ps1 -HeadlessOnly

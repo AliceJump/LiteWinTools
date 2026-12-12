@@ -3,21 +3,6 @@
 
 namespace lite {
 
-namespace {
-
-ComPtr<ID2D1StrokeStyle> MakeRoundStroke(ID2D1Factory6* factory, bool dashed = false) {
-    ComPtr<ID2D1StrokeStyle> style;
-    D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
-        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-        D2D1_LINE_JOIN_ROUND, 10.0f,
-        dashed ? D2D1_DASH_STYLE_CUSTOM : D2D1_DASH_STYLE_SOLID, 0.0f);
-    float dashes[] = { 2.2f, 2.2f };
-    factory->CreateStrokeStyle(props, dashed ? dashes : nullptr, dashed ? 2 : 0, style.ReleaseAndGetAddressOf());
-    return style;
-}
-
-} // namespace
-
 void DrawVectorIcon(
     D2DContext& ctx,
     IconId icon,
@@ -41,15 +26,15 @@ void DrawVectorIcon(
         return D2D1::RoundedRect(R(l, t, r, b), rad * s, rad * s);
     };
 
-    auto stroke = MakeRoundStroke(ctx.D2DFactory(), false);
-    auto dashed = MakeRoundStroke(ctx.D2DFactory(), true);
+    auto* stroke = ctx.RoundSolidStroke();
+    auto* dashed = ctx.RoundDashedStroke();
     auto line = [&](float x1, float y1, float x2, float y2, float w = -1.0f, ID2D1StrokeStyle* st = nullptr) {
-        dc->DrawLine(P(x1, y1), P(x2, y2), brush, w > 0 ? w : sw, st ? st : stroke.Get());
+        dc->DrawLine(P(x1, y1), P(x2, y2), brush, w > 0 ? w : sw, st ? st : stroke);
     };
 
     switch (icon) {
     case IconId::Copy:
-        dc->DrawRoundedRectangle(RR(9, 8, 20, 20, 2), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(9, 8, 20, 20, 2), brush, sw, stroke);
         line(6, 16, 5, 16);
         line(4, 15, 4, 5);
         line(5, 4, 15, 4);
@@ -57,9 +42,9 @@ void DrawVectorIcon(
         break;
 
     case IconId::Save:
-        dc->DrawRoundedRectangle(RR(4, 4, 20, 20, 2), brush, sw, stroke.Get());
-        dc->DrawRectangle(R(8, 4, 16, 10), brush, sw * 0.9f, stroke.Get());
-        dc->DrawRoundedRectangle(RR(7, 13, 17, 20, 1), brush, sw * 0.9f, stroke.Get());
+        dc->DrawRoundedRectangle(RR(4, 4, 20, 20, 2), brush, sw, stroke);
+        dc->DrawRectangle(R(8, 4, 16, 10), brush, sw * 0.9f, stroke);
+        dc->DrawRoundedRectangle(RR(7, 13, 17, 20, 1), brush, sw * 0.9f, stroke);
         line(13.5f, 5.5f, 13.5f, 8.5f, sw * 0.9f);
         break;
 
@@ -87,7 +72,7 @@ void DrawVectorIcon(
                 sink->AddLine(P(8, 19));
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
         }
         break;
@@ -106,7 +91,7 @@ void DrawVectorIcon(
                 sink->AddLine(P(16, 19));
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
         }
         break;
@@ -136,7 +121,7 @@ void DrawVectorIcon(
                 sink->AddLine(P(3.5f, 19));
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
         }
         break;
@@ -149,24 +134,24 @@ void DrawVectorIcon(
 
     case IconId::Settings:
         dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 3.2f * s, 3.2f * s), brush, sw);
-        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7.5f * s, 7.5f * s), brush, sw, dashed.Get());
+        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7.5f * s, 7.5f * s), brush, sw, dashed);
         break;
 
     case IconId::RegionSelect:
-        dc->DrawRoundedRectangle(RR(4, 4, 20, 20, 1.5f), brush, sw, dashed.Get());
+        dc->DrawRoundedRectangle(RR(4, 4, 20, 20, 1.5f), brush, sw, dashed);
         line(12, 9, 12, 15, sw * 0.85f);
         line(9, 12, 15, 12, sw * 0.85f);
         break;
 
     case IconId::WindowSelect:
-        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 19.5f, 2), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 19.5f, 2), brush, sw, stroke);
         line(3.5f, 9, 20.5f, 9, sw * 0.85f);
         dc->FillEllipse(D2D1::Ellipse(P(6.5f, 6.8f), 0.9f * s, 0.9f * s), brush);
         dc->FillEllipse(D2D1::Ellipse(P(9.3f, 6.8f), 0.9f * s, 0.9f * s), brush);
         break;
 
     case IconId::LassoSelect:
-        dc->DrawEllipse(D2D1::Ellipse(P(12, 10.5f), 7.5f * s, 5.5f * s), brush, sw, dashed.Get());
+        dc->DrawEllipse(D2D1::Ellipse(P(12, 10.5f), 7.5f * s, 5.5f * s), brush, sw, dashed);
         dc->DrawEllipse(D2D1::Ellipse(P(15, 17.5f), 2.3f * s, 2.3f * s), brush, sw);
         break;
 
@@ -230,13 +215,13 @@ void DrawVectorIcon(
                 sink->AddLine(P(17.5f, 13.8f));
                 sink->EndFigure(D2D1_FIGURE_END_CLOSED);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
         }
         break;
 
     case IconId::RectShape:
-        dc->DrawRoundedRectangle(RR(4, 5.5f, 20, 18.5f, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(4, 5.5f, 20, 18.5f, 1.5f), brush, sw, stroke);
         break;
 
     case IconId::EllipseShape:
@@ -288,7 +273,7 @@ void DrawVectorIcon(
         break;
 
     case IconId::BlurTool:
-        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7.5f * s, 7.5f * s), brush, sw, dashed.Get());
+        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7.5f * s, 7.5f * s), brush, sw, dashed);
         dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 4.2f * s, 4.2f * s), brush, sw * 0.85f);
         dc->FillEllipse(D2D1::Ellipse(P(12, 12), 1.6f * s, 1.6f * s), brush);
         break;
@@ -308,7 +293,7 @@ void DrawVectorIcon(
         break;
 
     case IconId::BeautifyShadow:
-        dc->DrawRoundedRectangle(RR(4, 4, 16.5f, 16.5f, 2.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(4, 4, 16.5f, 16.5f, 2.5f), brush, sw, stroke);
         line(8.5f, 20, 19.5f, 20, sw * 1.1f);
         line(20, 8.5f, 20, 19.5f, sw * 1.1f);
         break;
@@ -358,7 +343,7 @@ void DrawVectorIcon(
         break;
 
     case IconId::ZoomFit:
-        dc->DrawRoundedRectangle(RR(4, 5, 20, 19, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(4, 5, 20, 19, 1.5f), brush, sw, stroke);
         line(8, 9, 11, 9); line(8, 9, 8, 12);
         line(16, 15, 13, 15); line(16, 15, 16, 12);
         break;
@@ -380,7 +365,7 @@ void DrawVectorIcon(
                 sink->AddArc(D2D1::ArcSegment(P(6.5f, 16), D2D1::SizeF(7 * s, 7 * s), 0, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
             line(6.5f, 8, 6.5f, 4);
             line(6.5f, 8, 10.5f, 8);
@@ -397,7 +382,7 @@ void DrawVectorIcon(
                 sink->AddArc(D2D1::ArcSegment(P(17.5f, 16), D2D1::SizeF(7 * s, 7 * s), 0, D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
                 sink->EndFigure(D2D1_FIGURE_END_OPEN);
                 sink->Close();
-                dc->DrawGeometry(pg.Get(), brush, sw, stroke.Get());
+                dc->DrawGeometry(pg.Get(), brush, sw, stroke);
             }
             line(17.5f, 8, 17.5f, 4);
             line(17.5f, 8, 13.5f, 8);
@@ -405,13 +390,13 @@ void DrawVectorIcon(
         break;
 
     case IconId::FlipH:
-        line(12, 4, 12, 20, sw * 0.85f, dashed.Get());
+        line(12, 4, 12, 20, sw * 0.85f, dashed);
         line(4, 17, 9.5f, 7); line(9.5f, 7, 9.5f, 17); line(4, 17, 9.5f, 17);
         line(20, 17, 14.5f, 7); line(14.5f, 7, 14.5f, 17); line(20, 17, 14.5f, 17);
         break;
 
     case IconId::FlipV:
-        line(4, 12, 20, 12, sw * 0.85f, dashed.Get());
+        line(4, 12, 20, 12, sw * 0.85f, dashed);
         line(7, 4, 17, 9.5f); line(7, 9.5f, 17, 9.5f); line(7, 4, 7, 9.5f);
         line(7, 20, 17, 14.5f); line(7, 14.5f, 17, 14.5f); line(7, 20, 7, 14.5f);
         break;
@@ -432,13 +417,13 @@ void DrawVectorIcon(
         break;
 
     case IconId::Filmstrip:
-        dc->DrawRoundedRectangle(RR(3.5f, 5.5f, 20.5f, 18.5f, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(3.5f, 5.5f, 20.5f, 18.5f, 1.5f), brush, sw, stroke);
         line(9, 5.5f, 9, 18.5f, sw * 0.85f);
         line(15, 5.5f, 15, 18.5f, sw * 0.85f);
         break;
 
     case IconId::Slideshow:
-        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 16.5f, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 16.5f, 1.5f), brush, sw, stroke);
         line(8.5f, 20, 15.5f, 20);
         line(12, 16.5f, 12, 20);
         line(10, 8, 15, 10.5f);
@@ -447,7 +432,7 @@ void DrawVectorIcon(
         break;
 
     case IconId::CompareSplit:
-        dc->DrawRoundedRectangle(RR(3.5f, 5, 20.5f, 19, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(3.5f, 5, 20.5f, 19, 1.5f), brush, sw, stroke);
         line(12, 3.5f, 12, 20.5f, sw * 1.1f);
         break;
 
@@ -462,14 +447,14 @@ void DrawVectorIcon(
         break;
 
     case IconId::Wallpaper:
-        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 16, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 16, 1.5f), brush, sw, stroke);
         line(8.5f, 19.5f, 15.5f, 19.5f);
         line(12, 16, 12, 19.5f);
         line(6, 14, 10, 10); line(10, 10, 13, 13); line(13, 13, 15.5f, 11); line(15.5f, 11, 18, 14);
         break;
 
     case IconId::ExportFrame:
-        dc->DrawRoundedRectangle(RR(4, 9, 20, 20, 1.5f), brush, sw, stroke.Get());
+        dc->DrawRoundedRectangle(RR(4, 9, 20, 20, 1.5f), brush, sw, stroke);
         line(12, 15, 12, 4);
         line(8.5f, 7.5f, 12, 4);
         line(15.5f, 7.5f, 12, 4);
@@ -477,7 +462,7 @@ void DrawVectorIcon(
 
     case IconId::Reset:
         line(6, 6, 10, 6); line(6, 6, 6, 10);
-        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7 * s, 7 * s), brush, sw, dashed.Get());
+        dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7 * s, 7 * s), brush, sw, dashed);
         break;
 
     default:

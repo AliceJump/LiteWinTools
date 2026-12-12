@@ -17,6 +17,7 @@ constexpr UINT_PTR kSlideTimerId = 302;
 constexpr UINT_PTR kToastTimerId = 303;
 constexpr UINT_PTR kFsHideTimerId = 304;
 constexpr UINT_PTR kVerifyTimerId = 305;
+constexpr UINT WM_APP_VIEW_OCR_DONE = WM_APP + 51;
 
 enum ViewCmd {
     VC_OPEN = 1,
@@ -77,7 +78,8 @@ enum ViewCmd {
     VC_CTX_OCR_TIER_A,
     VC_CTX_OCR_TIER_B,
     VC_CTX_OCR_TIER_D,
-    VC_CTX_OCR_OPEN_INI
+    VC_CTX_OCR_OPEN_INI,
+    VC_CTX_COMPARE_PICK
 };
 
 enum SliderId {
@@ -131,6 +133,7 @@ bool ViewerWindow::Create(HINSTANCE hInst, const std::wstring& initialPath) {
         DestroyWindow(hwnd_);
         return false;
     }
+    gpuGen_ = d2d_.DeviceGeneration();
 
     filmstrip_.SetOwnerHwnd(hwnd_);
     LayoutUI();
@@ -143,6 +146,27 @@ bool ViewerWindow::Create(HINSTANCE hInst, const std::wstring& initialPath) {
     UpdateWindow(hwnd_);
     Render();
     return true;
+}
+
+void ViewerWindow::EnsureDeviceResources() {
+    if (!d2d_.IsValid() || gpuGen_ == d2d_.DeviceGeneration()) return;
+    gpuGen_ = d2d_.DeviceGeneration();
+    InvalidateColorChain();
+    filmstrip_.ReleaseGpuResources();
+    UploadCurrentFrameGpu();
+    if (compareMode_ && compareImg_) {
+        compareBmp_.Reset();
+        compareSvgDoc_.Reset();
+        if (compareImg_->isSvg) RebuildCompareSvgDoc();
+        else if (!compareImg_->frames.empty()) compareBmp_ = d2d_.CreateBitmapFromPixels(compareImg_->frames[0].pixels);
+    }
+}
+
+bool ViewerWindow::ConfirmDiscardEdits() {
+    if (!editMode_ || !editParams_.HasAnyChanges() || verifyPending_) return true;
+    int r = MessageBoxW(hwnd_, L"当前图片有未保存的调色/裁剪修改，是否放弃修改并继续？",
+        L"LitePhotos 提示", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
+    return r == IDYES;
 }
 
 void ViewerWindow::ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit) {
@@ -164,6 +188,7 @@ int ViewerWindow::RunMessageLoop() {
 
 void ViewerWindow::LoadPath(const std::wstring& path) {
     if (path.empty()) return;
+    CancelOcrWorker();
     filmstrip_.ResetForFolder();
     if (scanner_.ScanFromPath(path, scanner_.CurrentOrder())) {
         LoadCurrentEntry();
@@ -174,6 +199,7 @@ void ViewerWindow::LoadPath(const std::wstring& path) {
             currentImg_ = dec;
             currentFrameIdx_ = 0;
             editParams_.ResetAll();
+            InvalidateColorChain();
             ocrActive_ = false;
             UploadCurrentFrameGpu();
             FitToWindow();
@@ -195,6 +221,7 @@ void ViewerWindow::LoadFromClipboard() {
         Render();
         return;
     }
+    CancelOcrWorker();
     auto dec = std::make_shared<DecodedImage>();
     dec->meta.fileName = L"剪贴板图像";
     dec->meta.formatName = L"Clipboard";
@@ -204,6 +231,7 @@ void ViewerWindow::LoadFromClipboard() {
     currentImg_ = std::move(dec);
     currentFrameIdx_ = 0;
     editParams_.ResetAll();
+    InvalidateColorChain();
     ocrActive_ = false;
     UploadCurrentFrameGpu();
     FitToWindow();
@@ -215,9 +243,11 @@ void ViewerWindow::LoadFromClipboard() {
 }
 
 void ViewerWindow::LoadCurrentEntry() {
+    CancelOcrWorker();
     KillTimer(hwnd_, kAnimTimerId);
     currentBmp_.Reset();
     svgDoc_.Reset();
+    InvalidateColorChain();
     ocrActive_ = false;
     ocrResult_ = OcrResult{};
     editParams_.ResetAll();
@@ -234,7 +264,7 @@ void ViewerWindow::LoadCurrentEntry() {
     }
 
     UploadCurrentFrameGpu();
-    if (compareMode_) LoadCompareSecondImage();
+    if (compareMode_) LoadCompareSecondImage(compareCustomPath_);
 
     float dpi = GetWindowDpiScale(hwnd_);
     filmstrip_.EnsureVisible(scanner_.CurrentIndex(), static_cast<float>(d2d_.Width()), dpi);
@@ -265,9 +295,24 @@ void ViewerWindow::RebuildSvgDoc() {
         svgDoc_.ReleaseAndGetAddressOf());
 }
 
+void ViewerWindow::RebuildCompareSvgDoc() {
+    compareSvgDoc_.Reset();
+    if (!compareImg_ || !compareImg_->isSvg || compareImg_->svgUtf8.empty() || !d2d_.DC()) return;
+    ComPtr<IStream> st;
+    st.Attach(SHCreateMemStream(
+        reinterpret_cast<const BYTE*>(compareImg_->svgUtf8.data()),
+        static_cast<UINT>(compareImg_->svgUtf8.size())));
+    if (!st) return;
+    d2d_.DC()->CreateSvgDocument(
+        st.Get(),
+        D2D1::SizeF(static_cast<float>(compareImg_->Width()), static_cast<float>(compareImg_->Height())),
+        compareSvgDoc_.ReleaseAndGetAddressOf());
+}
+
 void ViewerWindow::UploadCurrentFrameGpu() {
     currentBmp_.Reset();
     svgDoc_.Reset();
+    InvalidateColorChain();
     currentHist_ = ImageHistogram{};
     if (!currentImg_ || !currentImg_->Valid()) return;
 
@@ -279,19 +324,50 @@ void ViewerWindow::UploadCurrentFrameGpu() {
     currentFrameIdx_ = Clamp(currentFrameIdx_, 0, static_cast<int>(currentImg_->frames.size()) - 1);
     const auto& pb = currentImg_->frames[currentFrameIdx_].pixels;
     currentBmp_ = d2d_.CreateBitmapFromPixels(pb);
+    gpuGen_ = d2d_.DeviceGeneration();
     if (showInfoPanel_ && currentFrameIdx_ == 0) {
         currentHist_ = ImageCodec::ComputeHistogram(pb);
     }
 }
 
-void ViewerWindow::LoadCompareSecondImage() {
+void ViewerWindow::LoadCompareSecondImage(const std::wstring& explicitPath) {
     compareBmp_.Reset();
+    compareSvgDoc_.Reset();
     compareImg_.reset();
-    if (!compareMode_ || scanner_.Count() < 2) return;
-    int nextIdx = (scanner_.CurrentIndex() + 1) % scanner_.Count();
-    compareImg_ = scanner_.LoadIndex(nextIdx, 4096);
-    if (compareImg_ && !compareImg_->isSvg && !compareImg_->frames.empty()) {
-        compareBmp_ = d2d_.CreateBitmapFromPixels(compareImg_->frames[0].pixels);
+    if (!compareMode_) return;
+    if (!explicitPath.empty()) {
+        auto dec = std::make_shared<DecodedImage>();
+        if (ImageCodec::LoadImageFile(explicitPath, *dec, 4096, false) && dec->Valid()) {
+            compareImg_ = std::move(dec);
+        }
+    }
+    if (!compareImg_ && scanner_.Count() >= 2) {
+        int nextIdx = (scanner_.CurrentIndex() + 1) % scanner_.Count();
+        compareImg_ = scanner_.LoadIndex(nextIdx, 4096);
+    }
+    if (compareImg_) {
+        if (compareImg_->isSvg) RebuildCompareSvgDoc();
+        else if (!compareImg_->frames.empty()) compareBmp_ = d2d_.CreateBitmapFromPixels(compareImg_->frames[0].pixels);
+    }
+}
+
+void ViewerWindow::PickCompareImageDialog() {
+    std::wstring buf(4096, L'\0');
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd_;
+    ofn.lpstrFilter = L"所有支持的图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.ico;*.heic;*.heif;*.avif;*.jxl;*.svg;*.tga;*.ppm;*.pgm;*.pbm;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.raf\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (GetOpenFileNameW(&ofn)) {
+        compareCustomPath_ = buf.c_str();
+        compareMode_ = true;
+        editMode_ = false;
+        LoadCompareSecondImage(compareCustomPath_);
+        LayoutUI();
+        if (fitMode_) FitToWindow();
+        Render();
     }
 }
 
@@ -358,6 +434,10 @@ void ViewerWindow::ZoomAtPoint(float factor, PointF screenPt) {
     RectF vp = GetViewportRect();
     float vcx = (vp.left + vp.right) * 0.5f;
     float vcy = (vp.top + vp.bottom) * 0.5f;
+    if (compareMode_ && !editMode_) {
+        float midX = vcx;
+        vcx = (screenPt.x < midX) ? ((vp.left + midX) * 0.5f) : ((midX + vp.right) * 0.5f);
+    }
     float ratio = newZoom / oldZoom;
 
     pan_.x = (screenPt.x - vcx) - (screenPt.x - vcx - pan_.x) * ratio;
@@ -369,6 +449,7 @@ void ViewerWindow::ZoomAtPoint(float factor, PointF screenPt) {
 
 void ViewerWindow::Navigate(int delta) {
     if (scanner_.Count() <= 1) return;
+    if (!ConfirmDiscardEdits()) return;
     scanner_.SetCurrentIndex(scanner_.CurrentIndex() + delta);
     LoadCurrentEntry();
 }
@@ -423,7 +504,7 @@ void ViewerWindow::LayoutUI() {
     addTop(VC_FLIP_V, IconId::FlipV, L"", L"垂直翻转 (V)", 0, editParams_.flipV, isRaster);
     addSep();
     addTop(VC_EDIT_TOGGLE, IconId::AdjustSliders, L"编辑", L"GPU 实时调色、滤镜、裁剪与缩放 (Ctrl+E)", 66.0f * dpi, editMode_, isRaster);
-    addTop(VC_COMPARE_TOGGLE, IconId::CompareSplit, L"", L"双图同步并排对比 (C)", 0, compareMode_, scanner_.Count() > 1);
+    addTop(VC_COMPARE_TOGGLE, IconId::CompareSplit, L"", L"双图同步并排对比 (C；右键可自选第二张图)", 0, compareMode_, hasImg);
     addTop(VC_OCR, IconId::OcrText, L"", L"OCR 提取图片文字 (O)", 0, ocrActive_, isRaster);
     addTop(VC_BG_CYCLE, IconId::Checkerboard, L"", L"切换透明背景 (棋盘格/深色/浅色) (B)", 0, false, hasImg);
 
@@ -452,7 +533,9 @@ void ViewerWindow::LayoutUI() {
     filmstripRect_ = (filmH > 0) ? RectF{ 0.0f, h - statusH - filmH, vp.right, h - statusH } : RectF{};
     rightPanelRect_ = (editMode_ || showInfoPanel_) ? RectF{ vp.right, vp.top, w, h - statusH } : RectF{};
 
-    // Build Edit Panel sliders & buttons when editMode_ is active (adaptive vertical layout, zero clipping!)
+    // Build Edit Panel sliders & buttons when editMode_ is active (scrollable slider viewport, zero overlap!)
+    editSliderClipRect_ = {};
+    editMaxScrollY_ = 0.0f;
     if (editMode_ && !rightPanelRect_.Empty()) {
         float px0 = rightPanelRect_.left + 14.0f * dpi;
         float px1 = rightPanelRect_.right - 14.0f * dpi;
@@ -471,47 +554,58 @@ void ViewerWindow::LayoutUI() {
             editButtons_.push_back({ VC_PRESET_BASE + i, IconId::None, ImagePipeline::PresetDisplayName(pr), L"一键滤镜",
                 { bx, by, bx + pillW, by + pillH }, editParams_.preset == pr, true });
         }
-        ey += (pillH + 4.0f * dpi) * 2 + 18.0f * dpi;
+        ey += (pillH + 4.0f * dpi) * 2 + 10.0f * dpi;
 
-        // Reserve bottom space for crop pills + 3 action rows so they are NEVER clipped
-        float bottomBlockH = 148.0f * dpi;
-        float availForSliders = std::max(180.0f * dpi, (rightPanelRect_.bottom - bottomBlockH) - ey);
-        const int kSliderCount = 10;
-        float slGap = Clamp(availForSliders / static_cast<float>(kSliderCount), 22.0f * dpi, 32.0f * dpi);
+        // Reserve bottom space for 2-row crop pills + 3 action rows so they are NEVER clipped or overlapped
+        float bottomBlockH = 166.0f * dpi;
+        float sliderAreaTop = ey;
+        float sliderAreaBottom = std::max(sliderAreaTop + 36.0f * dpi, rightPanelRect_.bottom - bottomBlockH);
+        editSliderClipRect_ = { rightPanelRect_.left + 2.0f, sliderAreaTop, rightPanelRect_.right - 2.0f, sliderAreaBottom };
 
+        const int kSliderCount = 11;
+        float slGap = 32.0f * dpi;
+        float totalContentH = 22.0f * dpi + kSliderCount * slGap;
+        editMaxScrollY_ = std::max(0.0f, totalContentH - (sliderAreaBottom - sliderAreaTop));
+        editScrollY_ = Clamp(editScrollY_, 0.0f, editMaxScrollY_);
+
+        float sy = sliderAreaTop + 20.0f * dpi - editScrollY_;
         auto addSl = [&](int id, const wchar_t* lbl, float minV, float maxV, float val, const wchar_t* suf = L"") {
-            editSliders_.push_back({ id, lbl, { px0, ey, px1, ey + 11.0f * dpi }, minV, maxV, val, 0.0f, suf });
-            ey += slGap;
+            editSliders_.push_back({ id, lbl, { px0, sy, px1, sy + 11.0f * dpi }, minV, maxV, val, 0.0f, suf });
+            sy += slGap;
         };
         addSl(SL_EXPOSURE, L"曝光", -2.0f, 2.0f, editParams_.exposure, L" EV");
         addSl(SL_BRIGHTNESS, L"亮度", -0.5f, 0.5f, editParams_.brightness);
         addSl(SL_CONTRAST, L"对比度", -1.0f, 1.0f, editParams_.contrast);
         addSl(SL_SATURATION, L"饱和度", -1.0f, 1.0f, editParams_.saturation);
         addSl(SL_TEMPERATURE, L"色温", -1.0f, 1.0f, editParams_.temperature);
+        addSl(SL_TINT, L"色调", -1.0f, 1.0f, editParams_.tint);
         addSl(SL_HIGHLIGHTS, L"高光", -1.0f, 1.0f, editParams_.highlights);
         addSl(SL_SHADOWS, L"阴影", -1.0f, 1.0f, editParams_.shadows);
         addSl(SL_SHARPEN, L"锐化", 0.0f, 1.0f, editParams_.sharpen);
         addSl(SL_VIGNETTE, L"暗角", 0.0f, 1.0f, editParams_.vignette);
         addSl(SL_STRAIGHTEN, L"拉直角度", -45.0f, 45.0f, editParams_.straightenDeg, L"°");
 
-        // Anchored bottom block: crop row + 3 action rows
-        float actY = rightPanelRect_.bottom - 134.0f * dpi;
-        float cw = (pw - 12.0f * dpi) / 4.0f;
-        editButtons_.push_back({ VC_CROP_FREE, IconId::None, L"自由裁", L"启用自由裁剪框", { px0, actY, px0 + cw, actY + 24.0f * dpi }, editParams_.hasCrop });
-        editButtons_.push_back({ VC_CROP_1_1, IconId::None, L"1:1", L"1:1 正方形裁剪", { px0 + (cw + 4 * dpi), actY, px0 + cw * 2 + 4 * dpi, actY + 24.0f * dpi } });
-        editButtons_.push_back({ VC_CROP_16_9, IconId::None, L"16:9", L"16:9 宽屏裁剪", { px0 + (cw + 4 * dpi) * 2, actY, px0 + cw * 3 + 8 * dpi, actY + 24.0f * dpi } });
-        editButtons_.push_back({ VC_CROP_CLEAR, IconId::None, L"清除裁", L"取消裁剪框", { px0 + (cw + 4 * dpi) * 3, actY, px1, actY + 24.0f * dpi } });
-        actY += 30.0f * dpi;
+        // Anchored bottom block: 2-row crop presets (free, 1:1, 4:3, 3:2, 16:9, clear) + 3 action rows
+        float actY = rightPanelRect_.bottom - 156.0f * dpi;
+        float c3w = (pw - 8.0f * dpi) / 3.0f;
+        editButtons_.push_back({ VC_CROP_FREE, IconId::None, L"自由裁", L"启用自由裁剪框", { px0, actY, px0 + c3w, actY + 23.0f * dpi }, editParams_.hasCrop });
+        editButtons_.push_back({ VC_CROP_1_1,  IconId::None, L"1:1",   L"1:1 正方形裁剪", { px0 + (c3w + 4 * dpi), actY, px0 + c3w * 2 + 4 * dpi, actY + 23.0f * dpi } });
+        editButtons_.push_back({ VC_CROP_4_3,  IconId::None, L"4:3",   L"4:3 标准裁剪",   { px0 + (c3w + 4 * dpi) * 2, actY, px1, actY + 23.0f * dpi } });
+        actY += 27.0f * dpi;
+        editButtons_.push_back({ VC_CROP_3_2,  IconId::None, L"3:2",   L"3:2 相机画幅",   { px0, actY, px0 + c3w, actY + 23.0f * dpi } });
+        editButtons_.push_back({ VC_CROP_16_9, IconId::None, L"16:9",  L"16:9 宽屏裁剪",  { px0 + (c3w + 4 * dpi), actY, px0 + c3w * 2 + 4 * dpi, actY + 23.0f * dpi } });
+        editButtons_.push_back({ VC_CROP_CLEAR,IconId::None, L"清除裁", L"取消裁剪框",     { px0 + (c3w + 4 * dpi) * 2, actY, px1, actY + 23.0f * dpi } });
+        actY += 29.0f * dpi;
 
         float halfW = (pw - 6.0f * dpi) * 0.5f;
         editButtons_.push_back({ VC_COMPARE_ORIG_HOLD, IconId::CompareSplit, L"对比原图", L"按住查看原图效果 (\\)", { px0, actY, px0 + halfW, actY + 26.0f * dpi }, compareOriginalHold_ });
         editButtons_.push_back({ VC_EDIT_RESET, IconId::Reset, L"重置全部", L"还原全部参数", { px0 + halfW + 6.0f * dpi, actY, px1, actY + 26.0f * dpi } });
         actY += 32.0f * dpi;
-        editButtons_.push_back({ VC_EDIT_RESIZE_HALF, IconId::None, L"导出 50%", L"缩小为 50% 尺寸并另存", { px0, actY, px0 + halfW, actY + 26.0f * dpi } });
-        editButtons_.push_back({ VC_EDIT_RESIZE_1080, IconId::None, L"导出1080p", L"长边缩放到 1920px 并另存", { px0 + halfW + 6.0f * dpi, actY, px1, actY + 26.0f * dpi } });
+        editButtons_.push_back({ VC_EDIT_RESIZE_HALF, IconId::None, L"导出 50%", L"按裁剪后尺寸缩小为 50% 并另存", { px0, actY, px0 + halfW, actY + 26.0f * dpi } });
+        editButtons_.push_back({ VC_EDIT_RESIZE_1080, IconId::None, L"导出1080p", L"按裁剪后长边缩放到 1920px 并另存", { px0 + halfW + 6.0f * dpi, actY, px1, actY + 26.0f * dpi } });
         actY += 32.0f * dpi;
-        editButtons_.push_back({ VC_EDIT_SAVE_OVERWRITE, IconId::Save, L"覆盖保存", L"保存修改至原文件", { px0, actY, px0 + halfW, actY + 28.0f * dpi }, false, scanner_.CurrentEntry() != nullptr });
-        editButtons_.push_back({ VC_EDIT_SAVE_COPY, IconId::Save, L"另存副本", L"另存为 PNG/JPG/WebP", { px0 + halfW + 6.0f * dpi, actY, px1, actY + 28.0f * dpi }, false, true, false, false, true });
+        editButtons_.push_back({ VC_EDIT_SAVE_OVERWRITE, IconId::Save, L"覆盖保存", L"原子保存修改至原文件", { px0, actY, px0 + halfW, actY + 28.0f * dpi }, false, scanner_.CurrentEntry() != nullptr });
+        editButtons_.push_back({ VC_EDIT_SAVE_COPY, IconId::Save, L"另存副本", L"另存为 PNG/JPG/BMP/TIFF", { px0 + halfW + 6.0f * dpi, actY, px1, actY + 28.0f * dpi }, false, true, false, false, true });
     }
 
     // Animation / multi-page mini player buttons
@@ -570,8 +664,11 @@ void ViewerWindow::RenderSingleImage(const RectF& vp, const ThemePalette& pal, f
 
         auto interp = (zoom_ >= 3.0f) ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_LINEAR;
         if (!compareOriginalHold_ && editParams_.HasColorChanges()) {
-            auto chain = ImagePipeline::BuildColorChain(dc, currentBmp_.Get(), editParams_);
-            dc->DrawImage(chain.output.Get(), D2D1::Point2F(0, 0), interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
+            if (colorChainDirty_ || !cachedColorChain_.output) {
+                cachedColorChain_ = ImagePipeline::BuildColorChain(dc, currentBmp_.Get(), editParams_);
+                colorChainDirty_ = false;
+            }
+            dc->DrawImage(cachedColorChain_.output.Get(), D2D1::Point2F(0, 0), interp, D2D1_COMPOSITE_MODE_SOURCE_OVER);
         } else {
             dc->DrawBitmap(currentBmp_.Get(),
                 D2D1::RectF(0, 0, static_cast<float>(currentImg_->Width()), static_cast<float>(currentImg_->Height())),
@@ -665,9 +762,16 @@ void ViewerWindow::RenderCompareImages(const RectF& vp, const ThemePalette& pal,
     RectF leftVp{ vp.left, vp.top, midX - 2.0f, vp.bottom };
     RectF rightVp{ midX + 2.0f, vp.top, vp.right, vp.bottom };
 
-    auto drawPane = [&](const RectF& pane, ID2D1Bitmap1* bmp, const std::wstring& title) {
+    auto drawPane = [&](const RectF& pane, ID2D1Bitmap1* bmp, ID2D1SvgDocument* svg, int imgW, int imgH, const std::wstring& title) {
         dc->PushAxisAlignedClip(ToD2D(pane), D2D1_ANTIALIAS_MODE_ALIASED);
-        if (bmp) {
+        if (svg && imgW > 0 && imgH > 0) {
+            float cx = (pane.left + pane.right) * 0.5f + pan_.x;
+            float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
+            float dw = imgW * zoom_, dh = imgH * zoom_;
+            dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(cx - dw * 0.5f, cy - dh * 0.5f));
+            dc->DrawSvgDocument(svg);
+            dc->SetTransform(D2D1::Matrix3x2F::Identity());
+        } else if (bmp) {
             auto sz = bmp->GetSize();
             float cx = (pane.left + pane.right) * 0.5f + pan_.x;
             float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
@@ -681,13 +785,17 @@ void ViewerWindow::RenderCompareImages(const RectF& vp, const ThemePalette& pal,
         dc->PopAxisAlignedClip();
     };
 
-    drawPane(leftVp, currentBmp_.Get(), currentImg_ ? currentImg_->meta.fileName : L"图 A");
-    drawPane(rightVp, compareBmp_.Get(), compareImg_ ? compareImg_->meta.fileName : L"图 B (下一张)");
+    drawPane(leftVp, currentBmp_.Get(), svgDoc_.Get(),
+        currentImg_ ? currentImg_->Width() : 0, currentImg_ ? currentImg_->Height() : 0,
+        currentImg_ ? currentImg_->meta.fileName : L"图 A");
+    drawPane(rightVp, compareBmp_.Get(), compareSvgDoc_.Get(),
+        compareImg_ ? compareImg_->Width() : 0, compareImg_ ? compareImg_->Height() : 0,
+        compareImg_ ? compareImg_->meta.fileName : L"图 B (右键可选)");
     dc->DrawLine(D2D1::Point2F(midX, vp.top), D2D1::Point2F(midX, vp.bottom), d2d_.SolidBrush(pal.accent), 2.0f);
 }
 
 void ViewerWindow::RenderMinimap(const RectF& vp, const RectF& imgRc, const ThemePalette& pal, float dpi) {
-    if (!currentBmp_) { minimapRect_ = {}; return; }
+    if (!currentBmp_ || !currentImg_) { minimapRect_ = {}; return; }
     auto* dc = d2d_.DC();
     float maxSide = 148.0f * dpi;
     float aspect = imgRc.Width() / std::max(1.0f, imgRc.Height());
@@ -699,7 +807,19 @@ void ViewerWindow::RenderMinimap(const RectF& vp, const RectF& imgRc, const Them
     float pad = 14.0f * dpi;
     minimapRect_ = { vp.right - mw - pad, vp.bottom - mh - pad, vp.right - pad, vp.bottom - pad };
     ui::DrawCard(d2d_, minimapRect_.Inflated(4.0f, 4.0f), 8.0f * dpi, pal, true);
-    dc->DrawBitmap(currentBmp_.Get(), ToD2D(minimapRect_), 0.92f, D2D1_INTERPOLATION_MODE_LINEAR);
+
+    int ow = 0, oh = 0;
+    ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
+    auto oriMat = ImagePipeline::BuildOrientationMatrix(currentImg_->Width(), currentImg_->Height(), editParams_);
+    auto miniMat = D2D1::Matrix3x2F::Scale(mw / std::max(1.0f, static_cast<float>(ow)), mh / std::max(1.0f, static_cast<float>(oh))) *
+                   D2D1::Matrix3x2F::Translation(minimapRect_.left, minimapRect_.top);
+    dc->PushAxisAlignedClip(ToD2D(minimapRect_), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    dc->SetTransform(oriMat * miniMat);
+    dc->DrawBitmap(currentBmp_.Get(),
+        D2D1::RectF(0, 0, static_cast<float>(currentImg_->Width()), static_cast<float>(currentImg_->Height())),
+        0.92f, D2D1_INTERPOLATION_MODE_LINEAR);
+    dc->SetTransform(D2D1::Matrix3x2F::Identity());
+    dc->PopAxisAlignedClip();
 
     // Visible viewport rectangle projected into minimap
     float u0 = Clamp((vp.left - imgRc.left) / imgRc.Width(), 0.0f, 1.0f);
@@ -722,6 +842,23 @@ void ViewerWindow::RenderEditPanel(const RectF& panelRc, const ThemePalette& pal
         { panelRc.left + 14.0f * dpi, panelRc.top + 10.0f * dpi, panelRc.right - 14.0f * dpi, panelRc.top + 34.0f * dpi },
         14.5f * dpi, pal.textPrimary, DWRITE_FONT_WEIGHT_SEMI_BOLD);
 
+    if (!editSliderClipRect_.Empty()) {
+        dc->PushAxisAlignedClip(ToD2D(editSliderClipRect_), D2D1_ANTIALIAS_MODE_ALIASED);
+        for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i) {
+            ui::DrawSlider(d2d_, editSliders_[i], pal, dpi, i == hoveredSliderIdx_, i == activeSliderIdx_);
+        }
+        if (editMaxScrollY_ > 1.0f) {
+            float barH = editSliderClipRect_.Height();
+            float thumbH = std::max(24.0f * dpi, barH * (barH / (barH + editMaxScrollY_)));
+            float t = editScrollY_ / editMaxScrollY_;
+            float ty = editSliderClipRect_.top + t * (barH - thumbH);
+            RectF sb{ panelRc.right - 5.0f * dpi, ty, panelRc.right - 2.0f * dpi, ty + thumbH };
+            dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(sb), 1.5f * dpi, 1.5f * dpi),
+                d2d_.SolidBrush(pal.borderStrong));
+        }
+        dc->PopAxisAlignedClip();
+    }
+
     for (int i = 0; i < static_cast<int>(editButtons_.size()); ++i) {
         if (!editButtons_[i].active && !editButtons_[i].accentTint && i != hoveredEditBtn_ && i != pressedEditBtn_) {
             auto rr = D2D1::RoundedRect(ToD2D(editButtons_[i].rect), 6.0f * dpi, 6.0f * dpi);
@@ -729,9 +866,6 @@ void ViewerWindow::RenderEditPanel(const RectF& panelRc, const ThemePalette& pal
             dc->DrawRoundedRectangle(rr, d2d_.SolidBrush(pal.border), 1.0f);
         }
         ui::DrawButton(d2d_, editButtons_[i], pal, dpi, i == hoveredEditBtn_, i == pressedEditBtn_);
-    }
-    for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i) {
-        ui::DrawSlider(d2d_, editSliders_[i], pal, dpi, i == hoveredSliderIdx_, i == activeSliderIdx_);
     }
 }
 
@@ -755,6 +889,7 @@ void ViewerWindow::RenderAnimBar(const RectF& vp, const ThemePalette& pal, float
 }
 
 void ViewerWindow::Render() {
+    EnsureDeviceResources();
     if (!d2d_.BeginDraw()) return;
     auto* dc = d2d_.DC();
     auto pal = GetThemePalette(IsSystemDarkMode());
@@ -852,20 +987,24 @@ void ViewerWindow::Render() {
         ui::DrawToast(d2d_, toast_, vp, pal, dpi);
     }
 
-    d2d_.EndDraw(true);
+    if (!d2d_.EndDraw(true)) {
+        EnsureDeviceResources();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
 }
 
 void ViewerWindow::OpenFileDialog() {
-    wchar_t buf[MAX_PATH]{};
+    if (!ConfirmDiscardEdits()) return;
+    std::wstring buf(4096, L'\0');
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"所有支持的图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.ico;*.heic;*.heif;*.avif;*.jxl;*.svg;*.tga;*.ppm;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.raf\0所有文件\0*.*\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFilter = L"所有支持的图片\0*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.webp;*.tif;*.tiff;*.ico;*.heic;*.heif;*.avif;*.jxl;*.svg;*.tga;*.ppm;*.pgm;*.pbm;*.dng;*.cr2;*.cr3;*.nef;*.arw;*.raf\0所有文件\0*.*\0";
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
     if (GetOpenFileNameW(&ofn)) {
-        LoadPath(buf);
+        LoadPath(buf.c_str());
     }
 }
 
@@ -882,30 +1021,45 @@ void ViewerWindow::SaveEdited(bool saveAsCopy, int resizeW, int resizeH) {
     std::wstring dstPath;
     if (!saveAsCopy && scanner_.CurrentEntry()) {
         dstPath = scanner_.CurrentEntry()->path;
+        // Guard against unsupported format overwrite (e.g. .webp without WIC WebP encoder)
+        if (ImageCodec::GetExtensionLower(dstPath) == L".webp" && !ImageCodec::IsWebpEncodeSupported()) {
+            toast_.Show(L"当前系统不支持 WebP 编码，请使用「另存副本」保存为 PNG/JPG", 3000, true);
+            SetTimer(hwnd_, kToastTimerId, 3100, nullptr);
+            Render();
+            return;
+        }
     } else {
-        wchar_t buf[MAX_PATH]{};
+        std::wstring buf(4096, L'\0');
         std::wstring stem = currentImg_->meta.fileName;
         auto dot = stem.find_last_of(L'.');
         if (dot != std::wstring::npos) stem = stem.substr(0, dot);
         std::wstring defName = stem + L"_edited.png";
-        wcsncpy_s(buf, defName.c_str(), _TRUNCATE);
+        wcsncpy_s(buf.data(), buf.size(), defName.c_str(), _TRUNCATE);
 
+        bool hasWebp = ImageCodec::IsWebpEncodeSupported();
         OPENFILENAMEW ofn{};
         ofn.lStructSize = sizeof(ofn);
         ofn.hwndOwner = hwnd_;
-        ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
-        ofn.lpstrFile = buf;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrDefExt = L"png";
+        ofn.lpstrFilter = hasWebp
+            ? L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0"
+            : L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
+        ofn.lpstrFile = buf.data();
+        ofn.nMaxFile = static_cast<DWORD>(buf.size());
+        ofn.lpstrDefExt = nullptr;
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
         if (!GetSaveFileNameW(&ofn)) return;
-        dstPath = buf;
+        static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp", L"tiff" };
+        static const wchar_t* kExtsNoWebp[] = { L"png", L"jpg", L"bmp", L"tiff" };
+        size_t maxF = hasWebp ? 5 : 4;
+        size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= maxF) ? (ofn.nFilterIndex - 1) : 0;
+        dstPath = EnsureFileExtension(buf.c_str(), hasWebp ? kExtsWebp[fi] : kExtsNoWebp[fi]);
     }
 
     if (ImageCodec::SaveImageFile(baked, dstPath, ImageSaveFormat::Auto, settings_.jpegSaveQuality)) {
         toast_.Show(L"保存成功: " + dstPath.substr(dstPath.find_last_of(L"\\/") + 1));
         if (!saveAsCopy) {
             scanner_.ClearCache();
+            filmstrip_.InvalidatePath(dstPath);
             LoadCurrentEntry();
         }
     } else {
@@ -917,18 +1071,21 @@ void ViewerWindow::SaveEdited(bool saveAsCopy, int resizeW, int resizeH) {
 
 void ViewerWindow::ExportCurrentFramePng() {
     if (!currentImg_ || currentImg_->frames.empty()) return;
-    wchar_t buf[MAX_PATH]{};
-    swprintf_s(buf, L"frame_%03d.png", currentFrameIdx_ + 1);
+    std::wstring buf(4096, L'\0');
+    wchar_t defName[64]{};
+    swprintf_s(defName, L"frame_%03d.png", currentFrameIdx_ + 1);
+    wcsncpy_s(buf.data(), buf.size(), defName, _TRUNCATE);
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
     ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0";
-    ofn.lpstrFile = buf;
-    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrFile = buf.data();
+    ofn.nMaxFile = static_cast<DWORD>(buf.size());
     ofn.lpstrDefExt = L"png";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn)) {
-        if (ImageCodec::SaveImageFile(currentImg_->frames[currentFrameIdx_].pixels, buf, ImageSaveFormat::Png)) {
+        std::wstring dst = EnsureFileExtension(buf.c_str(), L"png");
+        if (ImageCodec::SaveImageFile(currentImg_->frames[currentFrameIdx_].pixels, dst, ImageSaveFormat::Png)) {
             toast_.Show(L"已导出当前帧");
             SetTimer(hwnd_, kToastTimerId, 2000, nullptr);
             Render();
@@ -1022,33 +1179,58 @@ void ViewerWindow::ToggleSlideshow() {
     Render();
 }
 
+void ViewerWindow::CancelOcrWorker() {
+    ocrCancel_.store(true);
+    if (ocrThread_.joinable()) ocrThread_.join();
+    ocrCancel_.store(false);
+}
+
 void ViewerWindow::RunOcr(bool forceReRun) {
     if (!currentImg_ || currentImg_->isSvg || currentImg_->frames.empty()) return;
     if (ocrActive_ && !forceReRun) {
+        CancelOcrWorker();
         ocrActive_ = false;
         LayoutUI();
         Render();
         return;
     }
-    toast_.Show(L"正在隔离进程执行 [" + OcrEngine::TierShortName(ocrTier_) + L"] 识别...", 5000);
-    Render();
+    CancelOcrWorker();
+    toast_.Show(L"正在隔离进程执行 [" + OcrEngine::TierShortName(ocrTier_) + L"] 识别...", 15000);
+    InvalidateRect(hwnd_, nullptr, FALSE);
+
+    // Match displayed geometry (rotation/flip/straighten) so OCR word boxes align 100% with the viewport!
+    PixelBuffer ocrInput;
+    bool hasGeom = ((editParams_.rotationQuarter % 4) != 0 || editParams_.flipH || editParams_.flipV ||
+                    std::fabs(editParams_.straightenDeg) > 0.05f);
+    if (hasGeom) {
+        EditParams geomOnly{};
+        geomOnly.rotationQuarter = editParams_.rotationQuarter;
+        geomOnly.flipH = editParams_.flipH;
+        geomOnly.flipV = editParams_.flipV;
+        geomOnly.straightenDeg = editParams_.straightenDeg;
+        if (!ImagePipeline::BakeEditedImage(d2d_, currentImg_->frames[currentFrameIdx_].pixels, geomOnly, ocrInput)) {
+            ocrInput = currentImg_->frames[currentFrameIdx_].pixels;
+        }
+    } else {
+        ocrInput = currentImg_->frames[currentFrameIdx_].pixels;
+    }
 
     OcrOptions opts = OcrOptions::FromConfig(SettingsStore::LoadOcr());
     opts.tier = ocrTier_;
-    if (!settings_.ocrLang.empty()) opts.preferredLang = settings_.ocrLang;
-    ocrResult_ = OcrEngine::RecognizeIsolated(currentImg_->frames[currentFrameIdx_].pixels, opts);
-    if (ocrResult_.success && !ocrResult_.fullText.empty()) {
-        ocrActive_ = true;
-        ClipboardUtil::CopyText(ocrResult_.fullText, hwnd_);
-        toast_.Show(ocrResult_.engineName + L" 完成 (" + std::to_wstring(ocrResult_.elapsedMs) +
-                    L" ms)，已复制 " + std::to_wstring(ocrResult_.fullText.size()) + L" 字 (点击词块可单独复制)", 3200);
-    } else {
-        ocrActive_ = false;
-        toast_.Show(ocrResult_.fullText.empty() ? L"未识别到文字 (可右键切换 D / B / A 引擎)" : ocrResult_.errorMessage, 2800, true);
-    }
-    SetTimer(hwnd_, kToastTimerId, 3300, nullptr);
-    LayoutUI();
-    Render();
+    if (opts.preferredLang.empty() && !settings_.ocrLang.empty()) opts.preferredLang = settings_.ocrLang;
+
+    uint64_t seq = ++ocrJobSeq_;
+    HWND target = hwnd_;
+    ocrThread_ = std::thread([this, img = std::move(ocrInput), opts, seq, target]() {
+        OcrResult res = OcrEngine::RecognizeIsolated(img, opts, &ocrCancel_);
+        if (ocrCancel_.load()) return;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            pendingOcrResult_ = std::move(res);
+            pendingOcrSeq_ = seq;
+        }
+        PostMessageW(target, WM_APP_VIEW_OCR_DONE, 0, 0);
+    });
 }
 
 void ViewerWindow::ApplyCropAspect(float aspect) {
@@ -1072,6 +1254,7 @@ void ViewerWindow::ApplyCropAspect(float aspect) {
 void ViewerWindow::HandleCommand(int cmd) {
     if (cmd >= VC_PRESET_BASE && cmd < VC_PRESET_BASE + 7) {
         editParams_.preset = static_cast<PhotoFilterPreset>(cmd - VC_PRESET_BASE);
+        InvalidateColorChain();
         LayoutUI();
         Render();
         return;
@@ -1083,10 +1266,10 @@ void ViewerWindow::HandleCommand(int cmd) {
     case VC_ZOOM_OUT: ZoomAtPoint(1.0f / 1.25f, { (GetViewportRect().left + GetViewportRect().right) * 0.5f, (GetViewportRect().top + GetViewportRect().bottom) * 0.5f }); return;
     case VC_ZOOM_FIT: FitToWindow(); LayoutUI(); Render(); return;
     case VC_ZOOM_100: ZoomToActual(); LayoutUI(); Render(); return;
-    case VC_ROT_L: editParams_.rotationQuarter = (editParams_.rotationQuarter + 3) % 4; if (fitMode_) FitToWindow(); Render(); return;
-    case VC_ROT_R: editParams_.rotationQuarter = (editParams_.rotationQuarter + 1) % 4; if (fitMode_) FitToWindow(); Render(); return;
-    case VC_FLIP_H: editParams_.flipH = !editParams_.flipH; LayoutUI(); Render(); return;
-    case VC_FLIP_V: editParams_.flipV = !editParams_.flipV; LayoutUI(); Render(); return;
+    case VC_ROT_L: editParams_.rotationQuarter = (editParams_.rotationQuarter + 3) % 4; ocrActive_ = false; if (fitMode_) FitToWindow(); Render(); return;
+    case VC_ROT_R: editParams_.rotationQuarter = (editParams_.rotationQuarter + 1) % 4; ocrActive_ = false; if (fitMode_) FitToWindow(); Render(); return;
+    case VC_FLIP_H: editParams_.flipH = !editParams_.flipH; ocrActive_ = false; LayoutUI(); Render(); return;
+    case VC_FLIP_V: editParams_.flipV = !editParams_.flipV; ocrActive_ = false; LayoutUI(); Render(); return;
     case VC_EDIT_TOGGLE:
         editMode_ = !editMode_;
         if (editMode_) { showInfoPanel_ = false; compareMode_ = false; }
@@ -1096,8 +1279,19 @@ void ViewerWindow::HandleCommand(int cmd) {
         return;
     case VC_COMPARE_TOGGLE:
         compareMode_ = !compareMode_;
-        if (compareMode_) { editMode_ = false; LoadCompareSecondImage(); }
-        else { compareBmp_.Reset(); compareImg_.reset(); }
+        if (compareMode_) {
+            editMode_ = false;
+            LoadCompareSecondImage(compareCustomPath_);
+            if (!compareImg_) {
+                PickCompareImageDialog();
+                if (!compareImg_) compareMode_ = false;
+            }
+        } else {
+            compareBmp_.Reset();
+            compareSvgDoc_.Reset();
+            compareImg_.reset();
+            compareCustomPath_.clear();
+        }
         LayoutUI();
         if (fitMode_) FitToWindow();
         Render();
@@ -1153,22 +1347,28 @@ void ViewerWindow::HandleCommand(int cmd) {
     case VC_CROP_3_2: ApplyCropAspect(1.5f); return;
     case VC_CROP_16_9: ApplyCropAspect(16.0f / 9.0f); return;
     case VC_CROP_CLEAR: editParams_.hasCrop = false; LayoutUI(); Render(); return;
-    case VC_EDIT_RESET: editParams_.ResetAll(); LayoutUI(); if (fitMode_) FitToWindow(); Render(); return;
+    case VC_EDIT_RESET: editParams_.ResetAll(); InvalidateColorChain(); LayoutUI(); if (fitMode_) FitToWindow(); Render(); return;
     case VC_EDIT_SAVE_OVERWRITE: SaveEdited(false); return;
     case VC_EDIT_SAVE_COPY: SaveEdited(true); return;
     case VC_EDIT_RESIZE_HALF:
         if (currentImg_) {
             int ow = 0, oh = 0;
             ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
-            SaveEdited(true, std::max(1, ow / 2), std::max(1, oh / 2));
+            RectF cn = editParams_.hasCrop ? editParams_.cropNorm.Normalized() : RectF{ 0, 0, 1, 1 };
+            int cw = std::max(1, static_cast<int>(std::lround(cn.Width() * ow)));
+            int ch = std::max(1, static_cast<int>(std::lround(cn.Height() * oh)));
+            SaveEdited(true, std::max(1, cw / 2), std::max(1, ch / 2));
         }
         return;
     case VC_EDIT_RESIZE_1080:
         if (currentImg_) {
             int ow = 0, oh = 0;
             ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
-            double s = 1920.0 / static_cast<double>(std::max(1, std::max(ow, oh)));
-            if (s < 1.0) SaveEdited(true, std::max(1, static_cast<int>(std::lround(ow * s))), std::max(1, static_cast<int>(std::lround(oh * s))));
+            RectF cn = editParams_.hasCrop ? editParams_.cropNorm.Normalized() : RectF{ 0, 0, 1, 1 };
+            int cw = std::max(1, static_cast<int>(std::lround(cn.Width() * ow)));
+            int ch = std::max(1, static_cast<int>(std::lround(cn.Height() * oh)));
+            double s = 1920.0 / static_cast<double>(std::max(1, std::max(cw, ch)));
+            if (s < 1.0) SaveEdited(true, std::max(1, static_cast<int>(std::lround(cw * s))), std::max(1, static_cast<int>(std::lround(ch * s))));
             else SaveEdited(true);
         }
         return;
@@ -1219,6 +1419,7 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
     }
     AppendMenuW(menu, MF_STRING | (editMode_ ? MF_CHECKED : 0), VC_EDIT_TOGGLE, L"GPU 编辑与裁剪面板");
     AppendMenuW(menu, MF_STRING | (compareMode_ ? MF_CHECKED : 0), VC_COMPARE_TOGGLE, L"双图并排对比");
+    AppendMenuW(menu, MF_STRING, VC_CTX_COMPARE_PICK, L"选择对比的第二张图片...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
     HMENU sortMenu = CreatePopupMenu();
@@ -1287,6 +1488,9 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
         SettingsStore::EnsureOcrIniTemplate();
         ShellExecuteW(hwnd_, L"open", L"notepad.exe", (L"\"" + SettingsStore::GetIniPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         break;
+    case VC_CTX_COMPARE_PICK:
+        PickCompareImageDialog();
+        break;
     default:
         if (cmd > 0) HandleCommand(cmd);
         break;
@@ -1341,13 +1545,73 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DROPFILES: {
         HDROP hDrop = reinterpret_cast<HDROP>(wp);
-        wchar_t path[MAX_PATH]{};
-        if (DragQueryFileW(hDrop, 0, path, MAX_PATH) > 0) {
+        std::wstring path = QueryDropFirstFile(hDrop);
+        DragFinish(hDrop);
+        if (!path.empty() && ConfirmDiscardEdits()) {
             LoadPath(path);
         }
-        DragFinish(hDrop);
         return 0;
     }
+
+    case WM_APP_VIEW_OCR_DONE: {
+        bool valid = false;
+        {
+            std::lock_guard<std::mutex> lk(ocrMutex_);
+            if (pendingOcrSeq_ == ocrJobSeq_) {
+                ocrResult_ = std::move(pendingOcrResult_);
+                valid = true;
+            }
+        }
+        if (valid) {
+            if (ocrResult_.success && !ocrResult_.fullText.empty()) {
+                ocrActive_ = true;
+                ClipboardUtil::CopyText(ocrResult_.fullText, hwnd_);
+                std::wstring tip = ocrResult_.engineName + L" 完成 (" + std::to_wstring(ocrResult_.elapsedMs) +
+                    L" ms)，已复制 " + std::to_wstring(ocrResult_.fullText.size()) + L" 字 (点击词块可单独复制)";
+                if (!ocrResult_.fallbackNote.empty()) tip += L" | " + ocrResult_.fallbackNote;
+                toast_.Show(std::move(tip), 3200);
+            } else {
+                ocrActive_ = false;
+                std::wstring err = !ocrResult_.errorMessage.empty()
+                    ? (ocrResult_.engineName + L" 失败: " + ocrResult_.errorMessage)
+                    : L"未识别到文字 (可右键切换 D / B / A 引擎)";
+                toast_.Show(std::move(err), 3200, true);
+            }
+            SetTimer(hwnd_, kToastTimerId, 3300, nullptr);
+            LayoutUI();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+        }
+        return 0;
+    }
+
+    case WM_CAPTURECHANGED:
+        compareOriginalHold_ = false;
+        activeSliderIdx_ = -1;
+        draggingCrop_ = false;
+        cropDragCorner_ = -1;
+        draggingMinimap_ = false;
+        panning_ = false;
+        pressedTopBtn_ = -1;
+        pressedEditBtn_ = -1;
+        return 0;
+
+    case WM_DPICHANGED: {
+        const auto* rc = reinterpret_cast<const RECT*>(lp);
+        if (rc) {
+            SetWindowPos(hwnd_, nullptr, rc->left, rc->top, rc->right - rc->left, rc->bottom - rc->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+        LayoutUI();
+        if (fitMode_) FitToWindow();
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
+    }
+
+    case WM_SETTINGCHANGE:
+        RefreshThemeCache();
+        ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
+        InvalidateRect(hwnd_, nullptr, FALSE);
+        return 0;
 
     case WM_MOUSEMOVE: {
         float mx = static_cast<float>(static_cast<short>(LOWORD(lp)));
@@ -1360,7 +1624,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (wantUi != uiVisibleInFs_) {
                 uiVisibleInFs_ = wantUi;
                 LayoutUI();
-                Render();
+                InvalidateRect(hwnd_, nullptr, FALSE);
             }
             if (uiVisibleInFs_) SetTimer(hwnd_, kFsHideTimerId, 2400, nullptr);
         }
@@ -1383,7 +1647,8 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             case SL_VIGNETTE:    editParams_.vignette = sl.value; break;
             case SL_STRAIGHTEN:  editParams_.straightenDeg = sl.value; break;
             }
-            Render();
+            InvalidateColorChain();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
 
@@ -1409,7 +1674,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 cn.bottom = cn.top + ch;
             }
             editParams_.cropNorm = cn;
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
 
@@ -1422,7 +1687,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             pan_.x = (0.5f - u) * ow * zoom_;
             pan_.y = (0.5f - v) * oh * zoom_;
             fitMode_ = false;
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
 
@@ -1432,31 +1697,46 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             pan_.y += my - lastDragPt_.y;
             lastDragPt_ = { static_cast<LONG>(mx), static_cast<LONG>(my) };
             fitMode_ = false;
-            Render();
+            InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
 
-        // Hover hit tests
+        // Hover hit tests (zero redundant redraws when cursor moves over blank viewport!)
         int ht = -1, he = -1, hs = -1, ha = -1, hf = -1;
         for (int i = 0; i < static_cast<int>(topButtons_.size()); ++i)
             if (!topButtons_[i].isSeparator && topButtons_[i].rect.Contains(mx, my)) { ht = i; break; }
         for (int i = 0; i < static_cast<int>(editButtons_.size()); ++i)
             if (editButtons_[i].rect.Contains(mx, my)) { he = i; break; }
-        for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i)
-            if (editSliders_[i].trackRect.Inflated(8.0f * dpi, 10.0f * dpi).Contains(mx, my)) { hs = i; break; }
+        if (editMode_ && editSliderClipRect_.Contains(mx, my)) {
+            for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i)
+                if (editSliders_[i].trackRect.Inflated(8.0f * dpi, 10.0f * dpi).Contains(mx, my)) { hs = i; break; }
+        }
         for (int i = 0; i < static_cast<int>(animButtons_.size()); ++i)
             if (animButtons_[i].rect.Contains(mx, my)) { ha = i; break; }
         if (!filmstripRect_.Empty())
             hf = filmstrip_.HitTest({ mx, my }, filmstripRect_, scanner_.Count(), dpi);
 
+        int navMask = 0;
+        if (scanner_.Count() > 1 && GetViewportRect().Contains(mx, my)) {
+            if (std::fabs(mx - (prevNavRect_.left + prevNavRect_.right) * 0.5f) < 96.0f * dpi) {
+                navMask |= 1;
+                if (prevNavRect_.Contains(mx, my)) navMask |= 2;
+            }
+            if (std::fabs(mx - (nextNavRect_.left + nextNavRect_.right) * 0.5f) < 96.0f * dpi) {
+                navMask |= 4;
+                if (nextNavRect_.Contains(mx, my)) navMask |= 8;
+            }
+        }
+
         bool dirty = (ht != hoveredTopBtn_ || he != hoveredEditBtn_ || hs != hoveredSliderIdx_ ||
-                      ha != hoveredAnimBtn_ || hf != hoveredFilmIdx_ || scanner_.Count() > 1);
+                      ha != hoveredAnimBtn_ || hf != hoveredFilmIdx_ || navMask != edgeNavVisualState_);
         hoveredTopBtn_ = ht;
         hoveredEditBtn_ = he;
         hoveredSliderIdx_ = hs;
         hoveredAnimBtn_ = ha;
         hoveredFilmIdx_ = hf;
-        if (dirty) Render();
+        edgeNavVisualState_ = navMask;
+        if (dirty) InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
 
@@ -1489,12 +1769,14 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     return 0;
                 }
             }
-            for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i) {
-                if (editSliders_[i].trackRect.Inflated(8.0f * dpi, 10.0f * dpi).Contains(mx, my)) {
-                    activeSliderIdx_ = i;
-                    SetCapture(hwnd_);
-                    SendMessageW(hwnd_, WM_MOUSEMOVE, wp, lp);
-                    return 0;
+            if (editSliderClipRect_.Contains(mx, my)) {
+                for (int i = 0; i < static_cast<int>(editSliders_.size()); ++i) {
+                    if (editSliders_[i].trackRect.Inflated(8.0f * dpi, 10.0f * dpi).Contains(mx, my)) {
+                        activeSliderIdx_ = i;
+                        SetCapture(hwnd_);
+                        SendMessageW(hwnd_, WM_MOUSEMOVE, wp, lp);
+                        return 0;
+                    }
                 }
             }
             return 0;
@@ -1503,7 +1785,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         // Filmstrip click
         if (!filmstripRect_.Empty() && filmstripRect_.Contains(mx, my)) {
             int idx = filmstrip_.HitTest({ mx, my }, filmstripRect_, scanner_.Count(), dpi);
-            if (idx >= 0 && idx != scanner_.CurrentIndex()) {
+            if (idx >= 0 && idx != scanner_.CurrentIndex() && ConfirmDiscardEdits()) {
                 scanner_.SetCurrentIndex(idx);
                 LoadCurrentEntry();
             }
@@ -1628,7 +1910,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         float mx = static_cast<float>(static_cast<short>(LOWORD(lp)));
         float my = static_cast<float>(static_cast<short>(HIWORD(lp)));
         // Double click slider to reset it to 0
-        if (editMode_) {
+        if (editMode_ && editSliderClipRect_.Contains(mx, my)) {
             for (auto& sl : editSliders_) {
                 if (sl.trackRect.Inflated(8.0f * dpi, 10.0f * dpi).Contains(mx, my)) {
                     sl.value = sl.defaultVal;
@@ -1645,6 +1927,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     case SL_VIGNETTE: editParams_.vignette = 0; break;
                     case SL_STRAIGHTEN: editParams_.straightenDeg = 0; break;
                     }
+                    InvalidateColorChain();
                     Render();
                     return 0;
                 }
@@ -1671,6 +1954,12 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         ScreenToClient(hwnd_, &pt);
         PointF cpos{ static_cast<float>(pt.x), static_cast<float>(pt.y) };
 
+        if (editMode_ && !editSliderClipRect_.Empty() && editSliderClipRect_.Contains(cpos.x, cpos.y) && editMaxScrollY_ > 0.0f) {
+            editScrollY_ = Clamp(editScrollY_ + (delta > 0 ? -36.0f * dpi : 36.0f * dpi), 0.0f, editMaxScrollY_);
+            LayoutUI();
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
         if (!filmstripRect_.Empty() && filmstripRect_.Contains(cpos.x, cpos.y)) {
             filmstrip_.ScrollBy(delta > 0 ? -120.0f * dpi : 120.0f * dpi, scanner_.Count(), filmstripRect_.Width(), dpi);
             Render();
@@ -1698,8 +1987,8 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (wp == VK_LEFT || wp == VK_PRIOR) { Navigate(-1); return 0; }
         if (wp == VK_RIGHT || wp == VK_NEXT) { Navigate(1); return 0; }
-        if (wp == VK_HOME && scanner_.Count() > 0) { scanner_.SetCurrentIndex(0); LoadCurrentEntry(); return 0; }
-        if (wp == VK_END && scanner_.Count() > 0) { scanner_.SetCurrentIndex(scanner_.Count() - 1); LoadCurrentEntry(); return 0; }
+        if (wp == VK_HOME && scanner_.Count() > 0 && ConfirmDiscardEdits()) { scanner_.SetCurrentIndex(0); LoadCurrentEntry(); return 0; }
+        if (wp == VK_END && scanner_.Count() > 0 && ConfirmDiscardEdits()) { scanner_.SetCurrentIndex(scanner_.Count() - 1); LoadCurrentEntry(); return 0; }
         if (wp == VK_F11) { ToggleFullscreen(); return 0; }
         if (wp == VK_F5) { ToggleSlideshow(); return 0; }
         if (wp == VK_DELETE) { DeleteCurrentToRecycleBin(); return 0; }
@@ -1786,19 +2075,23 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
 
     case WM_CLOSE:
+        if (!ConfirmDiscardEdits()) return 0;
         DestroyWindow(hwnd_);
         return 0;
 
     case WM_DESTROY:
+        CancelOcrWorker();
         KillTimer(hwnd_, kAnimTimerId);
         KillTimer(hwnd_, kSlideTimerId);
         KillTimer(hwnd_, kToastTimerId);
         KillTimer(hwnd_, kFsHideTimerId);
         filmstrip_.Shutdown();
         scanner_.Shutdown();
+        InvalidateColorChain();
         currentBmp_.Reset();
         compareBmp_.Reset();
         svgDoc_.Reset();
+        compareSvgDoc_.Reset();
         currentImg_.reset();
         compareImg_.reset();
         d2d_.Shutdown();
