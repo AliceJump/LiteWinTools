@@ -31,12 +31,18 @@ struct SnipSettings {
     bool autoCopyOnCapture = true;
     bool instantCopyOnRelease = true;
     bool autoSaveOnCapture = false;
+    bool showCopyFeedback = true;
     bool showMagnifier = true;
     bool beautifyShadow = false;
     int recordFps = 30;
     bool recordCursor = true;
+    bool copyVideoFileOnStop = true;
     bool hijackSystemHotkeys = true;
     int origPrintScreenSnip = -1; // -1 = not recorded yet, 0/1 = original HKCU value
+    // Cross-session annotation style memory
+    uint32_t lastAnnoColorHex = 0xFF3B30;
+    float lastStrokeWidth = 3.0f;
+    float lastFontSize = 20.0f;
     // Hotkey modifiers & VK (default Alt+A region, Alt+S full, Alt+D delay 3s, Alt+R record, Alt+O OCR)
     uint32_t hkRegionMod = 1;  // MOD_ALT
     uint32_t hkRegionVk = 'A';
@@ -72,6 +78,8 @@ public:
     static OcrConfig LoadOcr();
     static void SaveOcr(const OcrConfig& c);
     static void EnsureOcrIniTemplate();
+    static bool IsSnipAutoRunEnabled();
+    static void SetSnipAutoRunEnabled(bool enable);
 };
 
 } // namespace lite

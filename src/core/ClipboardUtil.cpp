@@ -266,4 +266,68 @@ bool ClipboardUtil::GetImage(PixelBuffer& outPremul, HWND owner) {
     return ok;
 }
 
+bool ClipboardUtil::CopyFileDropList(const std::vector<std::wstring>& filePaths, HWND owner) {
+    struct Win32DropFilesHeader {
+        DWORD pFiles;
+        POINT pt;
+        BOOL fNC;
+        BOOL fWide;
+    };
+    static_assert(sizeof(Win32DropFilesHeader) == 20, "DROPFILES layout must be 20 bytes");
+
+    size_t totalWchars = 1; // trailing double-NUL terminator
+    size_t validCount = 0;
+    for (const auto& p : filePaths) {
+        if (!p.empty()) {
+            totalWchars += p.size() + 1;
+            ++validCount;
+        }
+    }
+    if (validCount == 0) return false;
+    if (!OpenClipboardWithRetry(owner)) return false;
+    EmptyClipboard();
+
+    size_t totalBytes = sizeof(Win32DropFilesHeader) + totalWchars * sizeof(wchar_t);
+    HGLOBAL hg = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, totalBytes);
+    if (!hg) {
+        CloseClipboard();
+        return false;
+    }
+    auto* raw = static_cast<uint8_t*>(GlobalLock(hg));
+    if (raw) {
+        auto* hdr = reinterpret_cast<Win32DropFilesHeader*>(raw);
+        hdr->pFiles = sizeof(Win32DropFilesHeader);
+        hdr->fWide = TRUE;
+        auto* dst = reinterpret_cast<wchar_t*>(raw + sizeof(Win32DropFilesHeader));
+        for (const auto& p : filePaths) {
+            if (p.empty()) continue;
+            std::memcpy(dst, p.data(), p.size() * sizeof(wchar_t));
+            dst += p.size();
+            *dst++ = L'\0';
+        }
+        *dst = L'\0';
+        GlobalUnlock(hg);
+    }
+    if (!SetClipboardData(CF_HDROP, hg)) {
+        GlobalFree(hg);
+        CloseClipboard();
+        return false;
+    }
+    CloseClipboard();
+    return true;
+}
+
+std::wstring ClipboardUtil::GetFileDropFirstPath(HWND owner) {
+    if (!OpenClipboardWithRetry(owner)) return {};
+    std::wstring out;
+    if (IsClipboardFormatAvailable(CF_HDROP)) {
+        HANDLE h = GetClipboardData(CF_HDROP);
+        if (h) {
+            out = QueryDropFirstFile(static_cast<HDROP>(h));
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
 } // namespace lite

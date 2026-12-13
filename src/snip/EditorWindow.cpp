@@ -30,6 +30,7 @@ enum EdCmd {
     ED_TOOL_PEN,
     ED_TOOL_HIGHLIGHT,
     ED_TOOL_MOSAIC,
+    ED_TOOL_MOSAIC_BRUSH,
     ED_TOOL_BLUR,
     ED_TOOL_REDACT,
     ED_TOOL_TEXT,
@@ -81,6 +82,8 @@ bool EditorWindow::Create(HINSTANCE hInst, PixelBuffer image, std::wstring title
 }
 
 bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, Callbacks cb) {
+    HICON hIconLg = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    HICON hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
     static bool reg = false;
     if (!reg) {
         WNDCLASSEXW wc{};
@@ -88,7 +91,8 @@ bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, 
         wc.style = CS_DBLCLKS;
         wc.lpfnWndProc = WndProc;
         wc.hInstance = hInst;
-        wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+        wc.hIcon = hIconLg ? hIconLg : LoadIconW(hInst, MAKEINTRESOURCEW(101));
+        wc.hIconSm = hIconSm ? hIconSm : wc.hIcon;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
         wc.lpszClassName = kEditorClass;
         RegisterClassExW(&wc);
@@ -105,6 +109,9 @@ bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, 
     auto settings = SettingsStore::LoadSnip();
     auto ocrCfg = SettingsStore::LoadOcr();
     beautifyShadow_ = settings.beautifyShadow;
+    activeColor_ = ColorF::FromHex(settings.lastAnnoColorHex, 1.0f);
+    strokeWidth_ = Clamp(settings.lastStrokeWidth, 1.0f, 24.0f);
+    fontSize_ = Clamp(settings.lastFontSize, 10.0f, 72.0f);
     ocrLang_ = !ocrCfg.lang.empty() ? ocrCfg.lang : (!settings.ocrLang.empty() ? settings.ocrLang : L"zh-Hans-CN");
     ocrTier_ = ocrCfg.defaultTier;
 
@@ -135,6 +142,8 @@ bool EditorWindow::Init(HINSTANCE hInst, PixelBuffer image, std::wstring title, 
         (screenW - winW) / 2, (screenH - winH) / 2, winW, winH,
         nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
+    if (hIconLg) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(hIconLg));
+    if (hIconSm) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(hIconSm));
 
     ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
     if (!d2d_.Initialize(hwnd_)) {
@@ -227,7 +236,8 @@ void EditorWindow::LayoutUI() {
     addBtn(ED_TOOL_LINE, IconId::LineTool, L"", L"直线 (4)", 0, activeTool_ == AnnotationTool::Line);
     addBtn(ED_TOOL_PEN, IconId::PenTool, L"", L"自由画笔 (5)", 0, activeTool_ == AnnotationTool::Pen);
     addBtn(ED_TOOL_HIGHLIGHT, IconId::HighlighterTool, L"", L"荧光笔 (6)", 0, activeTool_ == AnnotationTool::Highlighter);
-    addBtn(ED_TOOL_MOSAIC, IconId::MosaicTool, L"", L"马赛克打码 (7)", 0, activeTool_ == AnnotationTool::Mosaic);
+    addBtn(ED_TOOL_MOSAIC, IconId::MosaicTool, L"", L"矩形马赛克打码 (7)", 0, activeTool_ == AnnotationTool::Mosaic);
+    addBtn(ED_TOOL_MOSAIC_BRUSH, IconId::MosaicBrush, L"", L"涂抹打码画笔 (M，Shift+滚轮或 [ ] 调粗细)", 0, activeTool_ == AnnotationTool::MosaicBrush);
     addBtn(ED_TOOL_BLUR, IconId::BlurTool, L"", L"高斯模糊打码 (8)", 0, activeTool_ == AnnotationTool::Blur);
     addBtn(ED_TOOL_REDACT, IconId::RedactBlack, L"", L"涂黑隐私遮盖 (9)", 0, activeTool_ == AnnotationTool::Redact);
     addBtn(ED_TOOL_TEXT, IconId::TextTool, L"", L"文字标注 (T)", 0, activeTool_ == AnnotationTool::Text);
@@ -406,6 +416,21 @@ void EditorWindow::Render() {
         }
 
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
+
+        // Live cursor brush/font radius preview on canvas
+        if (canvasRc.Contains(mousePos_.x, mousePos_.y) && !cropMode_ && !ocrActive_ && !textEditHwnd_ &&
+            activeTool_ != AnnotationTool::Select && activeTool_ != AnnotationTool::None) {
+            float radImg = std::max(2.0f, strokeWidth_ * 0.5f);
+            if (activeTool_ == AnnotationTool::MosaicBrush) radImg = std::max(10.0f, strokeWidth_ * 3.2f);
+            else if (activeTool_ == AnnotationTool::Highlighter) radImg = std::max(7.0f, strokeWidth_ * 2.25f);
+            else if (activeTool_ == AnnotationTool::Text) radImg = fontSize_ * 0.5f;
+            else if (activeTool_ == AnnotationTool::Step) radImg = std::max(14.0f, strokeWidth_ * 4.5f);
+            float radScr = std::max(3.0f, radImg * zoom_);
+            dc->DrawEllipse(D2D1::Ellipse(ToD2D(mousePos_), radScr + 1.0f, radScr + 1.0f),
+                d2d_.SolidBrush(ColorF{ 0, 0, 0, 0.52f }), 1.2f);
+            dc->DrawEllipse(D2D1::Ellipse(ToD2D(mousePos_), radScr, radScr),
+                d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF, 0.86f)), 1.2f);
+        }
     } else {
         d2d_.DrawTextSimple(L"拖入图片、按 Ctrl+V 粘贴剪贴板图片，或点击左上角“新建”开始截图",
             canvasRc, 15.0f * dpi, pal.textSecondary, DWRITE_FONT_WEIGHT_NORMAL,
@@ -436,10 +461,17 @@ void EditorWindow::Render() {
 
     auto mem = GetProcessMemoryStats();
     wchar_t stBuf[256]{};
-    swprintf_s(stBuf, L"  %dx%d px   |   缩放 %.0f%%   |   标注 %zu   |   内存 %.1f MB",
-        sourcePixels_.width, sourcePixels_.height, zoom_ * 100.0f,
-        annotations_.Items().size(),
-        mem.privateBytes / (1024.0 * 1024.0));
+    if (activeTool_ == AnnotationTool::Text) {
+        swprintf_s(stBuf, L"  %dx%d px   |   缩放 %.0f%%   |   字号 %.0f px (Shift+滚轮 / [ ])   |   标注 %zu   |   内存 %.1f MB",
+            sourcePixels_.width, sourcePixels_.height, zoom_ * 100.0f, fontSize_,
+            annotations_.Items().size(),
+            mem.privateBytes / (1024.0 * 1024.0));
+    } else {
+        swprintf_s(stBuf, L"  %dx%d px   |   缩放 %.0f%%   |   粗细 %.0f px (Shift+滚轮 / [ ])   |   标注 %zu   |   内存 %.1f MB",
+            sourcePixels_.width, sourcePixels_.height, zoom_ * 100.0f, strokeWidth_,
+            annotations_.Items().size(),
+            mem.privateBytes / (1024.0 * 1024.0));
+    }
     d2d_.DrawTextSimple(stBuf, statusRc, 12.0f * dpi, pal.textSecondary, DWRITE_FONT_WEIGHT_NORMAL,
         DWRITE_TEXT_ALIGNMENT_LEADING, DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
@@ -688,8 +720,8 @@ LRESULT CALLBACK EditorWindow::TextEditSubclassProc(HWND hwnd, UINT msg, WPARAM 
 void EditorWindow::BeginTextInput(PointF imgPt) {
     CommitTextInput();
     textImgPos_ = imgPt;
-    float fontSizeImg = std::max(18.0f, strokeWidth_ * 6.0f);
-    float fontSizeScreen = Clamp(fontSizeImg * zoom_, 12.0f, 64.0f);
+    float fontSizeImg = Clamp(fontSize_, 10.0f, 72.0f);
+    float fontSizeScreen = Clamp(fontSizeImg * zoom_, 12.0f, 72.0f);
     textEditFont_ = CreateFontW(-static_cast<int>(std::lround(fontSizeScreen)), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH, L"Microsoft YaHei UI");
@@ -744,7 +776,7 @@ void EditorWindow::CommitTextInput() {
         it.type = AnnotationTool::Text;
         it.p0 = textImgPos_;
         it.color = activeColor_;
-        it.fontSize = std::max(18.0f, strokeWidth_ * 6.0f);
+        it.fontSize = Clamp(fontSize_, 10.0f, 72.0f);
         it.text = std::move(text);
         PointF sz = d2d_.MeasureText(it.text, it.fontSize, DWRITE_FONT_WEIGHT_SEMI_BOLD, 1600.0f);
         it.measuredW = sz.x;
@@ -752,6 +784,29 @@ void EditorWindow::CommitTextInput() {
         annotations_.Add(std::move(it));
         LayoutUI();
     }
+}
+
+void EditorWindow::PersistStyleSettings() {
+    auto s = SettingsStore::LoadSnip();
+    s.lastAnnoColorHex = activeColor_.ToHexRGB();
+    s.lastStrokeWidth = strokeWidth_;
+    s.lastFontSize = fontSize_;
+    SettingsStore::SaveSnip(s);
+}
+
+void EditorWindow::AdjustActiveToolSize(int steps) {
+    if (steps == 0) return;
+    if (activeTool_ == AnnotationTool::Text) {
+        fontSize_ = Clamp(fontSize_ + steps * 2.0f, 10.0f, 72.0f);
+        toast_.Show(L"文字字号 " + std::to_wstring(static_cast<int>(std::lround(fontSize_))) + L" px", 950);
+    } else {
+        strokeWidth_ = Clamp(strokeWidth_ + steps * 1.0f, 1.0f, 24.0f);
+        toast_.Show(L"笔触粗细 " + std::to_wstring(static_cast<int>(std::lround(strokeWidth_))) + L" px", 950);
+    }
+    PersistStyleSettings();
+    LayoutUI();
+    SetTimer(hwnd_, kToastTimerId, 1050, nullptr);
+    Render();
 }
 
 void EditorWindow::HandleToolCommand(int id) {
@@ -769,6 +824,7 @@ void EditorWindow::HandleToolCommand(int id) {
     case ED_TOOL_PEN: activeTool_ = AnnotationTool::Pen; cropMode_ = false; break;
     case ED_TOOL_HIGHLIGHT: activeTool_ = AnnotationTool::Highlighter; cropMode_ = false; break;
     case ED_TOOL_MOSAIC: activeTool_ = AnnotationTool::Mosaic; cropMode_ = false; break;
+    case ED_TOOL_MOSAIC_BRUSH: activeTool_ = AnnotationTool::MosaicBrush; cropMode_ = false; break;
     case ED_TOOL_BLUR: activeTool_ = AnnotationTool::Blur; cropMode_ = false; break;
     case ED_TOOL_REDACT: activeTool_ = AnnotationTool::Redact; cropMode_ = false; break;
     case ED_TOOL_TEXT: activeTool_ = AnnotationTool::Text; cropMode_ = false; break;
@@ -866,9 +922,9 @@ void EditorWindow::HandleToolCommand(int id) {
     case ED_COPY: CopyToClipboard(); return;
     case ED_QUICKSAVE: QuickSave(); return;
     case ED_SAVEAS: SaveAsDialog(); return;
-    case ED_WIDTH_S: strokeWidth_ = 2.0f; break;
-    case ED_WIDTH_M: strokeWidth_ = 4.0f; break;
-    case ED_WIDTH_L: strokeWidth_ = 7.0f; break;
+    case ED_WIDTH_S: strokeWidth_ = 2.0f; PersistStyleSettings(); break;
+    case ED_WIDTH_M: strokeWidth_ = 4.0f; PersistStyleSettings(); break;
+    case ED_WIDTH_L: strokeWidth_ = 7.0f; PersistStyleSettings(); break;
     default: break;
     }
     LayoutUI();
@@ -974,8 +1030,11 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         }
         if (drawing_) {
             PointF ip = ScreenToImage({ mx, my });
-            if (draftItem_.type == AnnotationTool::Pen || draftItem_.type == AnnotationTool::Highlighter) {
-                if ((GetKeyState(VK_SHIFT) & 0x8000) && draftItem_.type == AnnotationTool::Highlighter) {
+            if (draftItem_.type == AnnotationTool::Pen ||
+                draftItem_.type == AnnotationTool::Highlighter ||
+                draftItem_.type == AnnotationTool::MosaicBrush) {
+                if ((GetKeyState(VK_SHIFT) & 0x8000) &&
+                    (draftItem_.type == AnnotationTool::Highlighter || draftItem_.type == AnnotationTool::MosaicBrush)) {
                     ip.y = draftItem_.p0.y;
                 }
                 if (draftItem_.points.empty() ||
@@ -1013,6 +1072,10 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 dirty = true;
             }
         }
+        if (my > topBarH && !cropMode_ && !ocrActive_ && !textEditHwnd_ &&
+            activeTool_ != AnnotationTool::Select && activeTool_ != AnnotationTool::None) {
+            dirty = true;
+        }
         if (dirty) InvalidateRect(hwnd_, nullptr, FALSE);
         return 0;
     }
@@ -1034,6 +1097,7 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             for (size_t i = 0; i < colorSwatches_.size(); ++i) {
                 if (colorSwatches_[i].Contains(mx, my)) {
                     activeColor_ = paletteColors_[i];
+                    PersistStyleSettings();
                     Render();
                     return 0;
                 }
@@ -1130,7 +1194,9 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         draftItem_.p1 = ip;
         draftItem_.color = activeColor_;
         draftItem_.strokeWidth = strokeWidth_;
-        if (activeTool_ == AnnotationTool::Pen || activeTool_ == AnnotationTool::Highlighter) {
+        if (activeTool_ == AnnotationTool::Pen ||
+            activeTool_ == AnnotationTool::Highlighter ||
+            activeTool_ == AnnotationTool::MosaicBrush) {
             draftItem_.points.push_back(ip);
         }
         SetCapture(hwnd_);
@@ -1158,9 +1224,14 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (drawing_) {
             drawing_ = false;
             ReleaseCapture();
-            bool valid = (draftItem_.type == AnnotationTool::Pen || draftItem_.type == AnnotationTool::Highlighter)
-                ? (draftItem_.points.size() >= 2)
-                : (std::hypot(draftItem_.p1.x - draftItem_.p0.x, draftItem_.p1.y - draftItem_.p0.y) >= 3.0f);
+            bool valid = false;
+            if (draftItem_.type == AnnotationTool::MosaicBrush) {
+                valid = !draftItem_.points.empty();
+            } else if (draftItem_.type == AnnotationTool::Pen || draftItem_.type == AnnotationTool::Highlighter) {
+                valid = (draftItem_.points.size() >= 2);
+            } else {
+                valid = (std::hypot(draftItem_.p1.x - draftItem_.p0.x, draftItem_.p1.y - draftItem_.p0.y) >= 3.0f);
+            }
             if (valid) {
                 annotations_.Add(std::move(draftItem_));
                 LayoutUI();
@@ -1183,6 +1254,10 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_MOUSEWHEEL: {
         int delta = GET_WHEEL_DELTA_WPARAM(wp);
+        if ((GetKeyState(VK_SHIFT) & 0x8000) != 0) {
+            AdjustActiveToolSize(delta > 0 ? 1 : -1);
+            return 0;
+        }
         float factor = (delta > 0) ? 1.15f : (1.0f / 1.15f);
         zoom_ = Clamp(zoom_ * factor, 0.08f, 12.0f);
         Render();
@@ -1328,12 +1403,15 @@ LRESULT EditorWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             case '5': HandleToolCommand(ED_TOOL_PEN); return 0;
             case '6': HandleToolCommand(ED_TOOL_HIGHLIGHT); return 0;
             case '7': HandleToolCommand(ED_TOOL_MOSAIC); return 0;
+            case 'M': HandleToolCommand(ED_TOOL_MOSAIC_BRUSH); return 0;
             case '8': HandleToolCommand(ED_TOOL_BLUR); return 0;
             case '9': HandleToolCommand(ED_TOOL_REDACT); return 0;
             case 'T': HandleToolCommand(ED_TOOL_TEXT); return 0;
             case 'N': HandleToolCommand(ED_TOOL_STEP); return 0;
             case 'O': HandleToolCommand(ED_OCR); return 0;
             case 'P': HandleToolCommand(ED_PIN); return 0;
+            case VK_OEM_4: AdjustActiveToolSize(-1); return 0;
+            case VK_OEM_6: AdjustActiveToolSize(1); return 0;
             default: break;
             }
         }

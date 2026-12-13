@@ -16,7 +16,8 @@ enum class CaptureMode {
     Lasso,
     Ocr,
     Record,
-    Fullscreen
+    Fullscreen,
+    CurrentMonitor
 };
 
 struct OverlayResult {
@@ -33,6 +34,10 @@ struct OverlayResult {
     PixelBuffer image;
     RECT screenRect{};
     int delaySeconds = 0;
+    bool copiedToClipboard = false;
+    int outWidth = 0;
+    int outHeight = 0;
+    std::wstring savedFilePath;
 };
 
 class OverlayWindow {
@@ -52,9 +57,11 @@ private:
     float GetMonitorDpi(PointF clientPt) const;
     void LayoutModeBar();
     void LayoutActionBar();
+    void StepAdaptiveAnimations();
     void Render();
-    void DrawMagnifier(const ThemePalette& pal, float dpi);
-    void DrawSelectionHandles(const ThemePalette& pal, float dpi);
+    void DrawDimensionBadge(const RectF& targetRect, const AdaptiveSurfaceTokens& tok, float dpi);
+    void DrawMagnifier(const AdaptiveSurfaceTokens& tok, float dpi);
+    void DrawSelectionHandles(const AdaptiveSurfaceTokens& tok, float dpi);
 
     int HitTestHandle(PointF pt) const;
     void UpdateHoveredWindow(PointF pt);
@@ -62,6 +69,8 @@ private:
     void CommitInlineText();
     void CancelInlineText();
     bool BakeSelected(PixelBuffer& out, bool applyBeautify = false);
+    void PersistStyleSettings();
+    void AdjustActiveToolSize(int steps);
     void ExecuteAction(int cmd);
     void Finish(OverlayResult::Action act);
 
@@ -76,6 +85,18 @@ private:
     RECT virtualBounds_{};
     PixelBuffer desktopPixels_;
     ComPtr<ID2D1Bitmap1> desktopBitmap_;
+    ComPtr<ID2D1Bitmap1> blurredDesktopBitmap_;
+    ComPtr<ID2D1BitmapBrush> blurredDesktopBrush_;
+    AdaptiveState adpSel_;
+    AdaptiveState adpModeBar_;
+    AdaptiveState adpActionBar_;
+    AdaptiveState adpStyleBar_;
+    SpringPill modePill_;
+    SpringPill actionPill_;
+    ULONGLONG lastAnimTick_ = 0;
+    float marqueePhase_ = 0.15f;
+    float shockAge_ = 999.0f;
+    bool animMoving_ = false;
     std::vector<WindowSnapRect> windows_;
 
     CaptureMode mode_ = CaptureMode::Rect;
@@ -98,6 +119,7 @@ private:
     AnnotationTool activeTool_ = AnnotationTool::None;
     ColorF activeColor_ = ColorF::FromHex(0xFF3B30, 1.0f);
     float strokeWidth_ = 3.0f;
+    float fontSize_ = 20.0f;
     bool drawingAnno_ = false;
     AnnotationItem draftAnno_;
     HWND textEditHwnd_ = nullptr;

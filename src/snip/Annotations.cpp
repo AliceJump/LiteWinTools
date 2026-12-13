@@ -5,7 +5,7 @@
 namespace lite {
 
 RectF AnnotationItem::BoundingBox() const {
-    if (type == AnnotationTool::Pen || type == AnnotationTool::Highlighter) {
+    if (type == AnnotationTool::Pen || type == AnnotationTool::Highlighter || type == AnnotationTool::MosaicBrush) {
         if (points.empty()) return { p0.x, p0.y, p0.x, p0.y };
         RectF r{ points[0].x, points[0].y, points[0].x, points[0].y };
         for (const auto& pt : points) {
@@ -14,7 +14,10 @@ RectF AnnotationItem::BoundingBox() const {
             r.right = std::max(r.right, pt.x);
             r.bottom = std::max(r.bottom, pt.y);
         }
-        return r.Inflated(strokeWidth, strokeWidth);
+        float pad = (type == AnnotationTool::MosaicBrush)
+            ? std::max(10.0f, strokeWidth * 3.2f)
+            : ((type == AnnotationTool::Highlighter) ? std::max(7.0f, strokeWidth * 2.25f) : strokeWidth);
+        return r.Inflated(pad, pad);
     }
     if (type == AnnotationTool::Step) {
         float rad = std::max(14.0f, strokeWidth * 4.5f);
@@ -106,8 +109,13 @@ int AnnotationStore::HitTest(PointF imgPt, float tolerance) const {
             if (DistPointToSegment(imgPt, it.p0, it.p1) <= tol + 4.0f) return i;
             continue;
         }
-        if (it.type == AnnotationTool::Pen || it.type == AnnotationTool::Highlighter) {
-            float strokeTol = (it.type == AnnotationTool::Highlighter) ? std::max(tol, it.strokeWidth * 2.5f) : tol;
+        if (it.type == AnnotationTool::Pen || it.type == AnnotationTool::Highlighter || it.type == AnnotationTool::MosaicBrush) {
+            float strokeTol = (it.type == AnnotationTool::MosaicBrush)
+                ? std::max(tol, std::max(10.0f, it.strokeWidth * 3.2f))
+                : ((it.type == AnnotationTool::Highlighter) ? std::max(tol, it.strokeWidth * 2.5f) : tol);
+            if (it.points.size() == 1) {
+                if (std::hypot(imgPt.x - it.points[0].x, imgPt.y - it.points[0].y) <= strokeTol) return i;
+            }
             for (size_t k = 1; k < it.points.size(); ++k) {
                 if (DistPointToSegment(imgPt, it.points[k - 1], it.points[k]) <= strokeTol) return i;
             }
@@ -218,6 +226,71 @@ void RenderBlurRect(D2DContext& ctx, const RectF& rect, ID2D1Bitmap1* srcBmp, fl
     dc->PopAxisAlignedClip();
 }
 
+void RenderMosaicBrushStroke(D2DContext& ctx, const std::vector<PointF>& pts, float strokeWidth, const PixelBuffer& src) {
+    if (!src.Valid() || pts.empty()) return;
+    auto* dc = ctx.DC();
+    float radius = std::max(10.0f, strokeWidth * 3.2f);
+    int blockSz = Clamp(static_cast<int>(strokeWidth * 2.2f) + 6, 8, 36);
+
+    RectF bb{ pts[0].x, pts[0].y, pts[0].x, pts[0].y };
+    for (const auto& p : pts) {
+        bb.left = std::min(bb.left, p.x);
+        bb.top = std::min(bb.top, p.y);
+        bb.right = std::max(bb.right, p.x);
+        bb.bottom = std::max(bb.bottom, p.y);
+    }
+    bb = bb.Inflated(radius + static_cast<float>(blockSz), radius + static_cast<float>(blockSz));
+
+    int x0 = std::max(0, (static_cast<int>(std::floor(bb.left)) / blockSz) * blockSz);
+    int y0 = std::max(0, (static_cast<int>(std::floor(bb.top)) / blockSz) * blockSz);
+    int x1 = std::min(src.width, static_cast<int>(std::ceil(bb.right)));
+    int y1 = std::min(src.height, static_cast<int>(std::ceil(bb.bottom)));
+    if (x1 <= x0 || y1 <= y0) return;
+
+    float hitRad = radius + blockSz * 0.42f;
+    for (int by = y0; by < y1; by += blockSz) {
+        int byEnd = std::min(src.height, by + blockSz);
+        float cy = (by + byEnd) * 0.5f;
+        for (int bx = x0; bx < x1; bx += blockSz) {
+            int bxEnd = std::min(src.width, bx + blockSz);
+            float cx = (bx + bxEnd) * 0.5f;
+
+            bool hit = false;
+            if (pts.size() == 1) {
+                hit = (std::hypot(cx - pts[0].x, cy - pts[0].y) <= hitRad);
+            } else {
+                for (size_t k = 1; k < pts.size(); ++k) {
+                    if (DistPointToSegment({ cx, cy }, pts[k - 1], pts[k]) <= hitRad) {
+                        hit = true;
+                        break;
+                    }
+                }
+            }
+            if (!hit) continue;
+
+            uint64_t sr = 0, sg = 0, sb = 0, cnt = 0;
+            for (int y = by; y < byEnd; ++y) {
+                const uint8_t* row = src.Row(y);
+                for (int x = bx; x < bxEnd; ++x) {
+                    const uint8_t* p = row + x * 4;
+                    sb += p[0]; sg += p[1]; sr += p[2];
+                    ++cnt;
+                }
+            }
+            if (cnt > 0) {
+                ColorF avg = ColorF::FromRGBA(
+                    static_cast<uint8_t>(sr / cnt),
+                    static_cast<uint8_t>(sg / cnt),
+                    static_cast<uint8_t>(sb / cnt), 255);
+                dc->FillRectangle(D2D1::RectF(
+                    static_cast<float>(bx), static_cast<float>(by),
+                    static_cast<float>(bxEnd), static_cast<float>(byEnd)),
+                    ctx.SolidBrush(avg));
+            }
+        }
+    }
+}
+
 } // namespace
 
 void AnnotationStore::RenderItem(
@@ -313,6 +386,10 @@ void AnnotationStore::RenderItem(
 
     case AnnotationTool::Mosaic:
         RenderMosaicRect(ctx, nr, sourcePixels, static_cast<int>(item.strokeWidth * 3.5f) + 4);
+        break;
+
+    case AnnotationTool::MosaicBrush:
+        RenderMosaicBrushStroke(ctx, item.points, item.strokeWidth, sourcePixels);
         break;
 
     case AnnotationTool::Blur:

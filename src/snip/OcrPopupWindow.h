@@ -28,6 +28,8 @@ private:
     void ApplyThemeBrushes();
     void OpenConfigIni();
     void MergeLinesAndCopy();
+    void CopyAllAndClose();
+    void DrawSourcePreview(HDC hdc);
 
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK EditSubclassProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
@@ -41,6 +43,7 @@ private:
     HWND btnTierD_ = nullptr;
     HWND btnCopy_ = nullptr;
     HWND btnMerge_ = nullptr;
+    HWND btnPreview_ = nullptr;
     HWND btnConfig_ = nullptr;
     HWND btnClose_ = nullptr;
 
@@ -49,6 +52,9 @@ private:
     HBRUSH bgBrush_ = nullptr;
     HBRUSH editBrush_ = nullptr;
     bool dark_ = true;
+    bool showPreview_ = true;
+    RECT previewRect_{};
+    PixelBuffer previewStraight_;
 
     WNDPROC origEditProc_ = nullptr;
     PixelBuffer image_;

@@ -313,9 +313,11 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             L"  LitePhotos.exe [图片或文件夹路径]\n\n"
             L"常用快捷键:\n"
             L"  ← / →          切换同目录图片 (自然排序)\n"
-            L"  滚轮 / 0 / 1   光标中心平滑缩放 / 适应窗口 / 100%\n"
+            L"  滚轮 / 0 / 1   光标中心平滑缩放 / 适应窗口 / 100% (~125ms 阻尼过渡)\n"
+            L"  Q / E          左旋 / 右旋 90° (带平滑旋转过渡)\n"
             L"  Ctrl + E       展开 GPU 实时调色、滤镜与裁剪抽屉\n"
-            L"  C              双图同步缩放并排对比\n"
+            L"  C / Tab        双图对比 (Tab 切换卷帘叠对 / 并排分屏；按住空格 A/B 闪切)\n"
+            L"  Ctrl+Shift+A/P 一键送入 LiteSnip 标注编辑器 / 桌面置顶贴图\n"
             L"  O              隔离子进程 OCR 提字\n"
             L"  I / F / F11    EXIF 直方图面板 / 胶片缩略图条 / 沉浸全屏\n";
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
@@ -345,7 +347,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
     std::wstring openPath;
     std::wstring verifyPng;
     UINT verifyCloseMs = 0;
-    bool verifyInfo = false, verifyEdit = false;
+    bool verifyInfo = false, verifyEdit = false, verifyCompare = false;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == L"--verify-gui" && i + 2 < args.size()) {
             verifyPng = args[++i];
@@ -354,6 +356,8 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             verifyInfo = true;
         } else if (args[i] == L"--edit") {
             verifyEdit = true;
+        } else if (args[i] == L"--compare") {
+            verifyCompare = true;
         } else if (openPath.empty() && !args[i].empty() && args[i][0] != L'-') {
             openPath = args[i];
         }
@@ -364,7 +368,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
         lite::ViewerWindow viewer;
         if (viewer.Create(hInst, openPath)) {
             if (verifyCloseMs > 0) {
-                viewer.ConfigureVerifyMode(verifyPng, verifyCloseMs, verifyInfo, verifyEdit);
+                viewer.ConfigureVerifyMode(verifyPng, verifyCloseMs, verifyInfo, verifyEdit, verifyCompare);
             }
             exitCode = viewer.RunMessageLoop();
         }

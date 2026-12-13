@@ -21,7 +21,7 @@ public:
     bool Create(HINSTANCE hInst, const std::wstring& initialPath = L"");
     int RunMessageLoop();
     HWND Hwnd() const noexcept { return hwnd_; }
-    void ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit);
+    void ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit, bool openCompare = false);
 
 private:
     void EnsureDeviceResources();
@@ -39,12 +39,17 @@ private:
     void LayoutUI();
     RectF GetViewportRect() const;
     RectF GetImageScreenRect(int orientedW, int orientedH) const;
-    void FitToWindow();
-    void ZoomToActual();
+    float ComputeFitZoom() const;
+    void FitToWindow(bool animate = false);
+    void ZoomToActual(bool animate = false);
+    void StartViewTween(float targetZoom, PointF targetPan);
+    void StopViewTween() noexcept;
+    void TickViewTween();
     void ZoomAtPoint(float factor, PointF screenPt);
     void Navigate(int delta);
     void StepAnimFrame(int delta);
     void UpdateAnimTimer();
+    void LaunchSiblingLiteSnip(bool pinMode);
 
     void Render();
     void RenderSingleImage(const RectF& vp, const ThemePalette& pal, float dpi);
@@ -88,17 +93,27 @@ private:
     bool animPlaying_ = true;
     float animSpeed_ = 1.0f;
 
-    // Compare mode second image
+    // Compare mode second image & wipe slider
     bool compareMode_ = false;
+    bool compareWipeMode_ = true; // true = superimposed wipe slider, false = side-by-side split
+    float wipeRatio_ = 0.5f;
+    bool draggingWipe_ = false;
+    bool compareFlipHold_ = false;
+    RectF comparePillRect_{};
     std::wstring compareCustomPath_;
     std::shared_ptr<DecodedImage> compareImg_;
     ComPtr<ID2D1Bitmap1> compareBmp_;
     ComPtr<ID2D1SvgDocument> compareSvgDoc_;
 
-    // Viewport camera
+    // Viewport camera & micro-animations (0% CPU when settled)
     float zoom_ = 1.0f;
     bool fitMode_ = true;
     PointF pan_{ 0.0f, 0.0f };
+    bool tweenActive_ = false;
+    float targetZoom_ = 1.0f;
+    PointF targetPan_{ 0.0f, 0.0f };
+    float rotAnimDeg_ = 0.0f;
+    ULONGLONG lastTweenTick_ = 0;
     bool panning_ = false;
     bool draggingMinimap_ = false;
     POINT lastDragPt_{};

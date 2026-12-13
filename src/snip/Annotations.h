@@ -16,6 +16,7 @@ enum class AnnotationTool {
     Pen,
     Highlighter,
     Mosaic,
+    MosaicBrush,
     Blur,
     Redact,
     Text,

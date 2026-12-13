@@ -150,6 +150,12 @@ struct ColorF {
         return { ((rgb >> 16) & 0xFF) / 255.0f, ((rgb >> 8) & 0xFF) / 255.0f, (rgb & 0xFF) / 255.0f, alpha };
     }
     ColorF WithAlpha(float alpha) const noexcept { return { r, g, b, alpha }; }
+    uint32_t ToHexRGB() const noexcept {
+        uint32_t R = static_cast<uint32_t>(r <= 0.0f ? 0 : (r >= 1.0f ? 255 : static_cast<int>(r * 255.0f + 0.5f)));
+        uint32_t G = static_cast<uint32_t>(g <= 0.0f ? 0 : (g >= 1.0f ? 255 : static_cast<int>(g * 255.0f + 0.5f)));
+        uint32_t B = static_cast<uint32_t>(b <= 0.0f ? 0 : (b >= 1.0f ? 255 : static_cast<int>(b * 255.0f + 0.5f)));
+        return (R << 16) | (G << 8) | B;
+    }
 };
 
 // Unified 32-bit BGRA pixel buffer (premultiplied or straight alpha)

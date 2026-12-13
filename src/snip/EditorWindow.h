@@ -48,6 +48,8 @@ private:
     bool CanRedoAny() const noexcept { return annotations_.CanRedo() || !imgRedoStack_.empty(); }
 
     void HandleToolCommand(int id);
+    void PersistStyleSettings();
+    void AdjustActiveToolSize(int steps);
     bool BakeFinalImage(PixelBuffer& out);
     void CopyToClipboard();
     void QuickSave();
@@ -88,6 +90,7 @@ private:
     AnnotationTool activeTool_ = AnnotationTool::Arrow;
     ColorF activeColor_ = ColorF::FromHex(0xFF3B30, 1.0f);
     float strokeWidth_ = 3.0f;
+    float fontSize_ = 20.0f;
     bool beautifyShadow_ = false;
 
     // Drawing / selection state

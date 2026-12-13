@@ -163,6 +163,16 @@ void DrawVectorIcon(
         line(15, 20, 20, 20); line(20, 20, 20, 15);
         break;
 
+    case IconId::MonitorScreen:
+        dc->DrawRoundedRectangle(RR(3.5f, 4.5f, 20.5f, 15.5f, 1.8f), brush, sw, stroke);
+        line(12, 15.5f, 12, 19.5f);
+        line(8, 19.5f, 16, 19.5f);
+        line(6.5f, 7.5f, 9.2f, 7.5f, sw * 0.85f);
+        line(6.5f, 7.5f, 6.5f, 10.2f, sw * 0.85f);
+        line(17.5f, 12.5f, 14.8f, 12.5f, sw * 0.85f);
+        line(17.5f, 12.5f, 17.5f, 9.8f, sw * 0.85f);
+        break;
+
     case IconId::DelayClock:
         dc->DrawEllipse(D2D1::Ellipse(P(12, 13), 7.5f * s, 7.5f * s), brush, sw);
         line(9.5f, 3.5f, 14.5f, 3.5f);
@@ -272,6 +282,20 @@ void DrawVectorIcon(
         dc->DrawRectangle(R(4.5f, 4.5f, 19.5f, 19.5f), brush, sw * 0.8f);
         break;
 
+    case IconId::MosaicBrush:
+        for (int r = 0; r < 2; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                if ((r + c) % 2 == 0) {
+                    dc->FillRectangle(R(3.5f + c * 3.4f, 13.0f + r * 3.4f, 6.6f + c * 3.4f, 16.1f + r * 3.4f), brush);
+                }
+            }
+        }
+        line(12.5f, 11.5f, 18.2f, 4.5f);
+        line(15.2f, 13.8f, 20.5f, 6.8f);
+        line(18.2f, 4.5f, 20.5f, 6.8f);
+        line(12.5f, 11.5f, 15.2f, 13.8f);
+        break;
+
     case IconId::BlurTool:
         dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 7.5f * s, 7.5f * s), brush, sw, dashed);
         dc->DrawEllipse(D2D1::Ellipse(P(12, 12), 4.2f * s, 4.2f * s), brush, sw * 0.85f);
@@ -306,6 +330,14 @@ void DrawVectorIcon(
         line(9.5f, 11, 6.5f, 13);
         line(14.5f, 11, 17.5f, 13);
         line(12, 13, 12, 20.5f);
+        break;
+
+    case IconId::GhostLock:
+        dc->DrawRoundedRectangle(RR(5.5f, 10.5f, 18.5f, 20.0f, 2.0f), brush, sw, dashed);
+        line(8.5f, 10.5f, 8.5f, 7.0f);
+        line(8.5f, 7.0f, 15.5f, 7.0f);
+        line(15.5f, 7.0f, 15.5f, 10.5f);
+        dc->FillEllipse(D2D1::Ellipse(P(12, 15.2f), 1.4f * s, 1.4f * s), brush);
         break;
 
     case IconId::OcrText:
@@ -434,6 +466,15 @@ void DrawVectorIcon(
     case IconId::CompareSplit:
         dc->DrawRoundedRectangle(RR(3.5f, 5, 20.5f, 19, 1.5f), brush, sw, stroke);
         line(12, 3.5f, 12, 20.5f, sw * 1.1f);
+        break;
+
+    case IconId::CompareWipe:
+        dc->DrawRoundedRectangle(RR(3.5f, 5, 20.5f, 19, 1.5f), brush, sw, stroke);
+        line(12, 3.5f, 12, 20.5f, sw * 1.15f);
+        line(8.8f, 10.2f, 6.6f, 12.0f, sw * 0.9f);
+        line(6.6f, 12.0f, 8.8f, 13.8f, sw * 0.9f);
+        line(15.2f, 10.2f, 17.4f, 12.0f, sw * 0.9f);
+        line(17.4f, 12.0f, 15.2f, 13.8f, sw * 0.9f);
         break;
 
     case IconId::PrevArrow:

@@ -11,6 +11,8 @@ namespace {
 constexpr wchar_t kTrayClassName[] = L"LiteSnip_TrayHostWindow";
 constexpr UINT WM_TRAYICON = WM_APP + 1;
 constexpr UINT WM_APP_TRIGGER_CAPTURE = WM_APP + 2;
+constexpr UINT WM_APP_RELOAD_SETTINGS = WM_APP + 3;
+constexpr UINT WM_APP_PIN_UNLOCK_GHOST = WM_APP + 33;
 constexpr UINT_PTR kTrimTimerId = 1;
 
 HHOOK g_kbHook = nullptr;
@@ -42,13 +44,16 @@ enum TrayCmd {
     TC_WINDOW,
     TC_LASSO,
     TC_OCR,
+    TC_MONITOR,
     TC_FULLSCREEN,
     TC_DELAY3,
     TC_DELAY5,
     TC_RECORD,
     TC_EDITOR,
     TC_EDIT_CLIPBOARD,
+    TC_UNLOCK_PINS,
     TC_OPEN_DIR,
+    TC_SETTINGS_GUI,
     TC_OCR_TIER_AUTO,
     TC_OCR_TIER_A,
     TC_OCR_TIER_B,
@@ -79,6 +84,7 @@ void SpawnWorker(const std::wstring& args) {
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     if (CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        AllowSetForegroundWindow(pi.dwProcessId);
         CloseHandle(pi.hThread);
         CloseHandle(pi.hProcess);
     }
@@ -92,6 +98,24 @@ void ShowBalloon(TrayState& st, const wchar_t* title, const wchar_t* msg) {
     Shell_NotifyIconW(NIM_MODIFY, &st.nid);
 }
 
+std::wstring FormatTrayHotkey(uint32_t mod, uint32_t vk) {
+    std::wstring s;
+    if (mod & MOD_CONTROL) s += L"Ctrl+";
+    if (mod & MOD_ALT)     s += L"Alt+";
+    if (mod & MOD_SHIFT)   s += L"Shift+";
+    if (mod & MOD_WIN)     s += L"Win+";
+    if ((vk >= 'A' && vk <= 'Z') || (vk >= '0' && vk <= '9')) {
+        s.push_back(static_cast<wchar_t>(vk));
+    } else if (vk >= VK_F1 && vk <= VK_F24) {
+        s += L"F" + std::to_wstring(vk - VK_F1 + 1);
+    } else {
+        wchar_t buf[16]{};
+        swprintf_s(buf, L"0x%02X", vk);
+        s += buf;
+    }
+    return s;
+}
+
 void RegisterAllHotkeys(TrayState& st, bool notifyConflicts) {
     UnregisterHotKey(st.hwnd, HK_REGION);
     UnregisterHotKey(st.hwnd, HK_FULLSCREEN);
@@ -100,17 +124,17 @@ void RegisterAllHotkeys(TrayState& st, bool notifyConflicts) {
     UnregisterHotKey(st.hwnd, HK_OCR);
 
     std::wstring conflicts;
-    auto regOne = [&](int id, uint32_t mod, uint32_t vk, const wchar_t* label) {
+    auto regOne = [&](int id, uint32_t mod, uint32_t vk, const wchar_t* name) {
         if (!RegisterHotKey(st.hwnd, id, mod | MOD_NOREPEAT, vk)) {
             if (!conflicts.empty()) conflicts += L"、";
-            conflicts += label;
+            conflicts += std::wstring(name) + L"(" + FormatTrayHotkey(mod, vk) + L")";
         }
     };
-    regOne(HK_REGION, st.settings.hkRegionMod, st.settings.hkRegionVk, L"区域截图(Alt+A)");
-    regOne(HK_FULLSCREEN, st.settings.hkFullMod, st.settings.hkFullVk, L"全屏(Alt+S)");
-    regOne(HK_DELAY3, st.settings.hkDelayMod, st.settings.hkDelayVk, L"延时(Alt+D)");
-    regOne(HK_RECORD, st.settings.hkRecordMod, st.settings.hkRecordVk, L"录屏(Alt+R)");
-    regOne(HK_OCR, st.settings.hkOcrMod, st.settings.hkOcrVk, L"OCR(Alt+O)");
+    regOne(HK_REGION, st.settings.hkRegionMod, st.settings.hkRegionVk, L"区域截图");
+    regOne(HK_FULLSCREEN, st.settings.hkFullMod, st.settings.hkFullVk, L"全屏");
+    regOne(HK_DELAY3, st.settings.hkDelayMod, st.settings.hkDelayVk, L"延时");
+    regOne(HK_RECORD, st.settings.hkRecordMod, st.settings.hkRecordVk, L"录屏");
+    regOne(HK_OCR, st.settings.hkOcrMod, st.settings.hkOcrVk, L"OCR");
 
     if (notifyConflicts && !conflicts.empty()) {
         std::wstring msg = L"以下全局快捷键已被其他程序占用：" + conflicts + L"\n仍可使用 Win+Shift+S / PrintScreen 或托盘菜单。";
@@ -286,30 +310,11 @@ void UpdateSystemHotkeyHook(TrayState& st) {
 }
 
 bool IsAutoRunEnabled() {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
-        return false;
-    }
-    DWORD type = 0, cb = 0;
-    bool exists = (RegQueryValueExW(hKey, L"LiteSnip", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
-    RegCloseKey(hKey);
-    return exists;
+    return SettingsStore::IsSnipAutoRunEnabled();
 }
 
 void SetAutoRunEnabled(bool enable) {
-    HKEY hKey = nullptr;
-    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) != ERROR_SUCCESS) {
-        return;
-    }
-    if (enable) {
-        std::wstring cmd = L"\"" + GetExePath() + L"\" --tray";
-        RegSetValueExW(hKey, L"LiteSnip", 0, REG_SZ,
-            reinterpret_cast<const BYTE*>(cmd.c_str()),
-            static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
-    } else {
-        RegDeleteValueW(hKey, L"LiteSnip");
-    }
-    RegCloseKey(hKey);
+    SettingsStore::SetSnipAutoRunEnabled(enable);
 }
 
 void AddTrayIcon(TrayState& st) {
@@ -319,7 +324,8 @@ void AddTrayIcon(TrayState& st) {
     st.nid.uID = 1;
     st.nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     st.nid.uCallbackMessage = WM_TRAYICON;
-    st.nid.hIcon = LoadIconW(st.hInst, MAKEINTRESOURCEW(101));
+    st.nid.hIcon = static_cast<HICON>(LoadImageW(st.hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
+    if (!st.nid.hIcon) st.nid.hIcon = LoadIconW(st.hInst, MAKEINTRESOURCEW(101));
     if (!st.nid.hIcon) st.nid.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcsncpy_s(st.nid.szTip, L"LiteSnip 极速截图 (Win+Shift+S / PrtSc / Alt+A)", _TRUNCATE);
     Shell_NotifyIconW(NIM_ADD, &st.nid);
@@ -331,20 +337,23 @@ void ShowTrayMenu(TrayState& st) {
     HMENU menu = CreatePopupMenu();
     if (!menu) return;
 
-    AppendMenuW(menu, MF_STRING, TC_CAPTURE, L"区域/窗口截图  (Win+Shift+S / PrtSc / Alt+A)");
+    AppendMenuW(menu, MF_STRING, TC_CAPTURE, (L"区域/窗口截图  (Win+Shift+S / PrtSc / " + FormatTrayHotkey(st.settings.hkRegionMod, st.settings.hkRegionVk) + L")").c_str());
     AppendMenuW(menu, MF_STRING, TC_WINDOW, L"智能窗口截图  (Alt+PrtSc)");
     AppendMenuW(menu, MF_STRING, TC_LASSO, L"自由套索截图");
-    AppendMenuW(menu, MF_STRING, TC_OCR, L"框选 OCR 提字  (Win+Shift+T / Alt+O)");
-    AppendMenuW(menu, MF_STRING, TC_FULLSCREEN, L"全屏截图  (Ctrl+PrtSc / Alt+S)");
-    AppendMenuW(menu, MF_STRING, TC_DELAY3, L"延时 3 秒截图  (Alt+D)");
+    AppendMenuW(menu, MF_STRING, TC_OCR, (L"框选 OCR 提字  (Win+Shift+T / " + FormatTrayHotkey(st.settings.hkOcrMod, st.settings.hkOcrVk) + L")").c_str());
+    AppendMenuW(menu, MF_STRING, TC_MONITOR, L"当前显示器截图  (选区按空格 / 双击桌面)");
+    AppendMenuW(menu, MF_STRING, TC_FULLSCREEN, (L"全屏截图  (Ctrl+PrtSc / " + FormatTrayHotkey(st.settings.hkFullMod, st.settings.hkFullVk) + L")").c_str());
+    AppendMenuW(menu, MF_STRING, TC_DELAY3, (L"延时 3 秒截图  (" + FormatTrayHotkey(st.settings.hkDelayMod, st.settings.hkDelayVk) + L")").c_str());
     AppendMenuW(menu, MF_STRING, TC_DELAY5, L"延时 5 秒截图");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(menu, MF_STRING, TC_RECORD, L"区域录屏 (H.264 MP4)  (Alt+R)");
+    AppendMenuW(menu, MF_STRING, TC_RECORD, (L"区域录屏 (H.264 MP4)  (" + FormatTrayHotkey(st.settings.hkRecordMod, st.settings.hkRecordVk) + L")").c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, TC_EDITOR, L"打开截图编辑器...");
     AppendMenuW(menu, MF_STRING, TC_EDIT_CLIPBOARD, L"编辑剪贴板中的图片");
+    AppendMenuW(menu, MF_STRING, TC_UNLOCK_PINS, L"解除全部贴图鼠标穿透");
     AppendMenuW(menu, MF_STRING, TC_OPEN_DIR, L"打开截图保存目录");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(menu, MF_STRING, TC_SETTINGS_GUI, L"偏好设置与快捷键 / API...");
 
     HMENU ocrMenu = CreatePopupMenu();
     AppendMenuW(ocrMenu, MF_STRING | (ocrCfg.defaultTier == OcrTier::Auto ? MF_CHECKED : 0),
@@ -381,12 +390,24 @@ void ShowTrayMenu(TrayState& st) {
     case TC_WINDOW: SpawnWorker(L"--window"); break;
     case TC_LASSO: SpawnWorker(L"--lasso"); break;
     case TC_OCR: SpawnWorker(L"--ocr"); break;
+    case TC_MONITOR: SpawnWorker(L"--monitor"); break;
     case TC_FULLSCREEN: SpawnWorker(L"--fullscreen"); break;
     case TC_DELAY3: SpawnWorker(L"--delay 3"); break;
     case TC_DELAY5: SpawnWorker(L"--delay 5"); break;
     case TC_RECORD: SpawnWorker(L"--record"); break;
     case TC_EDITOR: SpawnWorker(L"--edit"); break;
     case TC_EDIT_CLIPBOARD: SpawnWorker(L"--edit-clipboard"); break;
+    case TC_UNLOCK_PINS: {
+        EnumWindows([](HWND h, LPARAM) -> BOOL {
+            wchar_t cls[64]{};
+            if (GetClassNameW(h, cls, 64) > 0 && wcscmp(cls, L"LiteSnip_PinWindow") == 0) {
+                PostMessageW(h, WM_APP_PIN_UNLOCK_GHOST, 0, 0);
+            }
+            return TRUE;
+        }, 0);
+        break;
+    }
+    case TC_SETTINGS_GUI: SpawnWorker(L"--settings"); break;
     case TC_OPEN_DIR:
         CreateDirectoryW(st.settings.saveDir.c_str(), nullptr);
         ShellExecuteW(nullptr, L"open", st.settings.saveDir.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
@@ -466,6 +487,15 @@ LRESULT CALLBACK TrayWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         else SpawnWorker(L"--capture");
         return 0;
 
+    case WM_APP_RELOAD_SETTINGS:
+        if (st) {
+            st->settings = SettingsStore::LoadSnip();
+            RegisterAllHotkeys(*st, true);
+            UpdateSystemHotkeyHook(*st);
+            TrimProcessMemory();
+        }
+        return 0;
+
     case WM_TRAYICON:
         if (!st) return 0;
         if (lp == WM_LBUTTONUP) {
@@ -535,6 +565,8 @@ int RunSnipTrayHost(HINSTANCE hInst, bool benchmarkMode) {
     wc.cbSize = sizeof(wc);
     wc.lpfnWndProc = TrayWndProc;
     wc.hInstance = hInst;
+    wc.hIcon = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    wc.hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
     wc.lpszClassName = kTrayClassName;
     RegisterClassExW(&wc);
 

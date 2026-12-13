@@ -122,6 +122,21 @@ void ApplyDarkControlTheme(HWND ctrl, bool dark) noexcept {
     using SetWindowThemeFn = HRESULT(WINAPI*)(HWND, LPCWSTR, LPCWSTR);
     auto fn = reinterpret_cast<SetWindowThemeFn>(GetProcAddress(ux, "SetWindowTheme"));
     if (fn) {
+        wchar_t cls[32]{};
+        GetClassNameW(ctrl, cls, 32);
+        if (_wcsicmp(cls, L"ComboBox") == 0) {
+            fn(ctrl, dark ? L"DarkMode_CFD" : L"CFD", nullptr);
+            return;
+        }
+        if (_wcsicmp(cls, L"Button") == 0) {
+            LONG style = GetWindowLongW(ctrl, GWL_STYLE) & 0x0FL;
+            if (style == BS_CHECKBOX || style == BS_AUTOCHECKBOX ||
+                style == BS_RADIOBUTTON || style == BS_AUTORADIOBUTTON) {
+                if (dark) fn(ctrl, L"", L"");
+                else fn(ctrl, L"Explorer", nullptr);
+                return;
+            }
+        }
         fn(ctrl, dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     }
 }

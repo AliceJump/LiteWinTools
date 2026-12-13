@@ -9,16 +9,16 @@ enum class IconId {
     // Common
     Copy, Save, Close, Check, Undo, Redo, Delete, Folder, OpenFile, More, Settings,
     // Snip capture modes & actions
-    RegionSelect, WindowSelect, LassoSelect, Fullscreen, DelayClock, RecordVideo, StopRecord, Pause, Play,
+    RegionSelect, WindowSelect, LassoSelect, Fullscreen, MonitorScreen, DelayClock, RecordVideo, StopRecord, Pause, Play,
     // Annotation tools
     CursorSelect, RectShape, EllipseShape, LineTool, ArrowTool, PenTool, HighlighterTool,
-    TextTool, MosaicTool, BlurTool, StepNumber, CropTool, BeautifyShadow,
-    PinScreen, OcrText, ColorPicker, RedactBlack,
+    TextTool, MosaicTool, MosaicBrush, BlurTool, StepNumber, CropTool, BeautifyShadow,
+    PinScreen, GhostLock, OcrText, ColorPicker, RedactBlack,
     // Photos viewer & edit tools
     ZoomIn, ZoomOut, ZoomFit, ZoomActual,
     RotateLeft, RotateRight, FlipH, FlipV,
     AdjustSliders, InfoCircle, Filmstrip, Slideshow, FullscreenExpand,
-    CompareSplit, PrevArrow, NextArrow, Wallpaper, Checkerboard, ExportFrame,
+    CompareSplit, CompareWipe, PrevArrow, NextArrow, Wallpaper, Checkerboard, ExportFrame,
     EditMode, Heart, Reset
 };
 

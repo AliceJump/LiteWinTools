@@ -154,12 +154,16 @@ if (-not $HeadlessOnly) {
 
     $uiPhotosInfo = Join-Path $OutPhotos "ui_litephotos_info.png"
     $uiPhotosEdit = Join-Path $OutPhotos "ui_litephotos_edit.png"
+    $uiPhotosWipe = Join-Path $OutPhotos "ui_litephotos_wipe.png"
     $uiSnipEditor = Join-Path $OutSnip "ui_litesnip_editor.png"
+    $uiSnipSettings = Join-Path $OutSnip "ui_litesnip_settings.png"
 
     Test-GuiLifecycle "LitePhotos (empty GUI)" $PhotosExe "--verify-gui `"`" 900" ""
     Test-GuiLifecycle "LitePhotos (1080p + Info)" $PhotosExe "`"$samplePng`" --verify-gui `"$uiPhotosInfo`" 1100 --info" $uiPhotosInfo
     Test-GuiLifecycle "LitePhotos (1080p + Edit)" $PhotosExe "`"$samplePng`" --verify-gui `"$uiPhotosEdit`" 1100 --edit" $uiPhotosEdit
+    Test-GuiLifecycle "LitePhotos (Wipe Compare)" $PhotosExe "`"$samplePng`" --verify-gui `"$uiPhotosWipe`" 1100 --compare" $uiPhotosWipe
     Test-GuiLifecycle "LiteSnip --edit (annotated)" $SnipExe "--edit `"$annotPng`" --verify-gui `"$uiSnipEditor`" 1100" $uiSnipEditor
+    Test-GuiLifecycle "LiteSnip --settings (OCR)" $SnipExe "--settings --tab-ocr --verify-gui `"$uiSnipSettings`" 900" $uiSnipSettings
 }
 
 Write-Output "`n============================================================"

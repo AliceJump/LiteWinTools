@@ -244,7 +244,7 @@ function Build-AppRes([string]$AppKind, [string]$AppName, [string]$FileDesc, [st
 "@
     $manifestBytes = [System.Text.Encoding]::UTF8.GetBytes($manifestXml)
     $versionBytes = Build-VersionInfoBytes $AppName $FileDesc
-    $sizes = @(16, 32, 48, 256)
+    $sizes = @(16, 20, 24, 32, 48, 64, 256)
     $pngList = [System.Collections.Generic.List[byte[]]]::new()
     foreach ($s in $sizes) {
         [byte[]]$b = Render-IconPng $AppKind $s

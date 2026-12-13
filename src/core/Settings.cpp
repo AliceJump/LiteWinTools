@@ -37,12 +37,17 @@ SnipSettings SettingsStore::LoadSnip() {
     s.autoCopyOnCapture = ReadInt(ini, L"LiteSnip", L"AutoCopy", 1) != 0;
     s.instantCopyOnRelease = ReadInt(ini, L"LiteSnip", L"InstantCopyOnRelease", 1) != 0;
     s.autoSaveOnCapture = ReadInt(ini, L"LiteSnip", L"AutoSave", 0) != 0;
+    s.showCopyFeedback = ReadInt(ini, L"LiteSnip", L"ShowCopyFeedback", 1) != 0;
     s.showMagnifier = ReadInt(ini, L"LiteSnip", L"ShowMagnifier", 1) != 0;
     s.beautifyShadow = ReadInt(ini, L"LiteSnip", L"BeautifyShadow", 0) != 0;
     s.recordFps = Clamp(ReadInt(ini, L"LiteSnip", L"RecordFps", 30), 10, 60);
     s.recordCursor = ReadInt(ini, L"LiteSnip", L"RecordCursor", 1) != 0;
+    s.copyVideoFileOnStop = ReadInt(ini, L"LiteSnip", L"CopyVideoFileOnStop", 1) != 0;
     s.hijackSystemHotkeys = ReadInt(ini, L"LiteSnip", L"HijackSystemHotkeys", 1) != 0;
     s.origPrintScreenSnip = Clamp(ReadInt(ini, L"LiteSnip", L"OrigPrintScreenSnip", -1), -1, 2);
+    s.lastAnnoColorHex = static_cast<uint32_t>(Clamp(ReadInt(ini, L"LiteSnip", L"LastAnnoColorHex", 0xFF3B30), 0, 0xFFFFFF));
+    s.lastStrokeWidth = Clamp(ReadInt(ini, L"LiteSnip", L"LastStrokeWidthTenths", 30), 10, 240) / 10.0f;
+    s.lastFontSize = static_cast<float>(Clamp(ReadInt(ini, L"LiteSnip", L"LastFontSize", 20), 10, 72));
     s.hkRegionMod = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkRegionMod", MOD_ALT));
     s.hkRegionVk = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkRegionVk", 'A'));
     s.hkFullMod = static_cast<uint32_t>(ReadInt(ini, L"LiteSnip", L"HkFullMod", MOD_ALT));
@@ -65,12 +70,17 @@ void SettingsStore::SaveSnip(const SnipSettings& s) {
     WriteInt(ini, L"LiteSnip", L"AutoCopy", s.autoCopyOnCapture ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"InstantCopyOnRelease", s.instantCopyOnRelease ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"AutoSave", s.autoSaveOnCapture ? 1 : 0);
+    WriteInt(ini, L"LiteSnip", L"ShowCopyFeedback", s.showCopyFeedback ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"ShowMagnifier", s.showMagnifier ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"BeautifyShadow", s.beautifyShadow ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"RecordFps", s.recordFps);
     WriteInt(ini, L"LiteSnip", L"RecordCursor", s.recordCursor ? 1 : 0);
+    WriteInt(ini, L"LiteSnip", L"CopyVideoFileOnStop", s.copyVideoFileOnStop ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"HijackSystemHotkeys", s.hijackSystemHotkeys ? 1 : 0);
     WriteInt(ini, L"LiteSnip", L"OrigPrintScreenSnip", s.origPrintScreenSnip);
+    WriteInt(ini, L"LiteSnip", L"LastAnnoColorHex", static_cast<int>(s.lastAnnoColorHex & 0xFFFFFFu));
+    WriteInt(ini, L"LiteSnip", L"LastStrokeWidthTenths", Clamp(static_cast<int>(s.lastStrokeWidth * 10.0f + 0.5f), 10, 240));
+    WriteInt(ini, L"LiteSnip", L"LastFontSize", Clamp(static_cast<int>(s.lastFontSize + 0.5f), 10, 72));
     WriteInt(ini, L"LiteSnip", L"HkRegionMod", static_cast<int>(s.hkRegionMod));
     WriteInt(ini, L"LiteSnip", L"HkRegionVk", static_cast<int>(s.hkRegionVk));
     WriteInt(ini, L"LiteSnip", L"HkFullMod", static_cast<int>(s.hkFullMod));
@@ -151,6 +161,131 @@ void SettingsStore::EnsureOcrIniTemplate() {
     GetPrivateProfileStringW(L"Ocr", L"ApiModel", L"", probe, 32, ini.c_str());
     if (probe[0] == L'\0') {
         SaveOcr(LoadOcr());
+    }
+}
+
+namespace {
+
+int RunSilentProcess(std::wstring cmdLine, std::string* outStdout = nullptr) {
+    SECURITY_ATTRIBUTES sa{ sizeof(sa), nullptr, TRUE };
+    HANDLE hRead = nullptr, hWrite = nullptr;
+    if (outStdout) {
+        if (!CreatePipe(&hRead, &hWrite, &sa, 0)) return -1;
+        SetHandleInformation(hRead, HANDLE_FLAG_INHERIT, 0);
+    }
+
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW | (outStdout ? STARTF_USESTDHANDLES : 0);
+    si.wShowWindow = SW_HIDE;
+    si.hStdOutput = hWrite;
+    si.hStdError = hWrite;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(
+        nullptr, cmdLine.data(), nullptr, nullptr,
+        outStdout ? TRUE : FALSE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (hWrite) CloseHandle(hWrite);
+    if (!ok) {
+        if (hRead) CloseHandle(hRead);
+        return -1;
+    }
+
+    if (outStdout && hRead) {
+        outStdout->clear();
+        char buf[1024];
+        DWORD got = 0;
+        while (ReadFile(hRead, buf, sizeof(buf), &got, nullptr) && got > 0) {
+            outStdout->append(buf, got);
+        }
+        CloseHandle(hRead);
+    }
+
+    WaitForSingleObject(pi.hProcess, 3500);
+    DWORD exitCode = 1;
+    GetExitCodeProcess(pi.hProcess, &exitCode);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(exitCode);
+}
+
+bool RawContainsBytes(const std::string& hay, const void* needle, size_t nlen) {
+    if (nlen == 0 || hay.size() < nlen) return false;
+    const auto* np = static_cast<const char*>(needle);
+    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+        if (std::memcmp(hay.data() + i, np, nlen) == 0) return true;
+    }
+    return false;
+}
+
+// Returns 1 = Scheduled Task exists & enabled, 0 = exists & disabled, -1 = no Scheduled Task
+int QuerySnipScheduledTaskState() {
+    std::string xml;
+    int rc = RunSilentProcess(L"schtasks.exe /Query /TN \"LiteSnip\" /XML", &xml);
+    if (rc != 0) return -1;
+    static constexpr char kDisabledAscii[] = "<Enabled>false</Enabled>";
+    static constexpr wchar_t kDisabledUtf16[] = L"<Enabled>false</Enabled>";
+    if (RawContainsBytes(xml, kDisabledAscii, sizeof(kDisabledAscii) - 1) ||
+        RawContainsBytes(xml, kDisabledUtf16, (sizeof(kDisabledUtf16) - sizeof(wchar_t)))) {
+        return 0;
+    }
+    return 1;
+}
+
+void DeleteLegacyRunRegistryValue() {
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+        RegDeleteValueW(hKey, L"LiteSnip");
+        RegCloseKey(hKey);
+    }
+}
+
+} // namespace
+
+bool SettingsStore::IsSnipAutoRunEnabled() {
+    int taskState = QuerySnipScheduledTaskState();
+    if (taskState >= 0) {
+        return taskState == 1;
+    }
+    HKEY hKey = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &hKey) != ERROR_SUCCESS) {
+        return false;
+    }
+    DWORD type = 0, cb = 0;
+    bool exists = (RegQueryValueExW(hKey, L"LiteSnip", nullptr, &type, nullptr, &cb) == ERROR_SUCCESS);
+    RegCloseKey(hKey);
+    return exists;
+}
+
+void SettingsStore::SetSnipAutoRunEnabled(bool enable) {
+    int taskState = QuerySnipScheduledTaskState();
+    if (taskState >= 0) {
+        DeleteLegacyRunRegistryValue();
+        std::wstring args = enable ? L"/Change /TN \"LiteSnip\" /ENABLE" : L"/Change /TN \"LiteSnip\" /DISABLE";
+        if (RunSilentProcess(L"schtasks.exe " + args) != 0) {
+            ShellExecuteW(nullptr, L"runas", L"schtasks.exe", args.c_str(), nullptr, SW_HIDE);
+        }
+        return;
+    }
+
+    if (enable) {
+        std::wstring exe = GetExePath();
+        std::wstring createCmd = L"schtasks.exe /Create /TN \"LiteSnip\" /TR \"\\\"" + exe + L"\\\" --tray\" /SC ONLOGON /RL HIGHEST /F";
+        if (RunSilentProcess(createCmd) == 0) {
+            DeleteLegacyRunRegistryValue();
+            return;
+        }
+        HKEY hKey = nullptr;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_SET_VALUE, &hKey) == ERROR_SUCCESS) {
+            std::wstring cmd = L"\"" + exe + L"\" --tray";
+            RegSetValueExW(hKey, L"LiteSnip", 0, REG_SZ,
+                reinterpret_cast<const BYTE*>(cmd.c_str()),
+                static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
+            RegCloseKey(hKey);
+        }
+    } else {
+        DeleteLegacyRunRegistryValue();
     }
 }
 

@@ -14,6 +14,8 @@
 #include "snip/PinWindow.h"
 #include "snip/OcrPopupWindow.h"
 #include "snip/ScreenRecorder.h"
+#include "snip/CopyFeedbackWindow.h"
+#include "snip/SettingsWindow.h"
 
 #include <shellapi.h>
 #include <fstream>
@@ -27,6 +29,7 @@ void CheckInteractiveExit(const ScreenRecorder* recorder) {
     if (EditorWindow::ActiveCount() <= 0 &&
         PinWindow::ActiveCount() <= 0 &&
         OcrPopupWindow::ActiveCount() <= 0 &&
+        CopyFeedbackWindow::ActiveCount() <= 0 &&
         (!recorder || !recorder->IsRecording())) {
         PostQuitMessage(0);
     }
@@ -325,6 +328,7 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
         AnnotationItem e1{}; e1.type = AnnotationTool::Ellipse; e1.p0 = { 350, 60 }; e1.p1 = { 520, 180 }; e1.color = ColorF::FromHex(0x34C759); e1.strokeWidth = 4.0f; annos.push_back(e1);
         AnnotationItem a1{}; a1.type = AnnotationTool::Arrow; a1.p0 = { 340, 310 }; a1.p1 = { 210, 190 }; a1.color = ColorF::FromHex(0x0A84FF); a1.strokeWidth = 4.5f; annos.push_back(a1);
         AnnotationItem m1{}; m1.type = AnnotationTool::Mosaic; m1.p0 = { 540, 140 }; m1.p1 = { 760, 240 }; m1.strokeWidth = 4.0f; annos.push_back(m1);
+        AnnotationItem mb1{}; mb1.type = AnnotationTool::MosaicBrush; mb1.points = { { 540, 80 }, { 620, 95 }, { 730, 85 } }; mb1.strokeWidth = 5.0f; annos.push_back(mb1);
         AnnotationItem b1{}; b1.type = AnnotationTool::Blur; b1.p0 = { 540, 260 }; b1.p1 = { 760, 360 }; b1.strokeWidth = 4.0f; annos.push_back(b1);
         AnnotationItem rd{}; rd.type = AnnotationTool::Redact; rd.p0 = { 70, 390 }; rd.p1 = { 310, 430 }; annos.push_back(rd);
         AnnotationItem s1{}; s1.type = AnnotationTool::Step; s1.p0 = { 66, 66 }; s1.stepNumber = 1; s1.color = ColorF::FromHex(0xFF3B30); s1.strokeWidth = 3.5f; annos.push_back(s1);
@@ -366,6 +370,24 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
         }
     }
 
+    bool mp4DropCopyOk = false;
+    if (recOk && mp4Bytes > 1000 && mp4HasFtyp) {
+        if (ClipboardUtil::CopyFileDropList({ mp4Path })) {
+            mp4DropCopyOk = (ClipboardUtil::GetFileDropFirstPath() == mp4Path);
+        }
+    }
+    bool mosaicBrushHitOk = false;
+    {
+        AnnotationStore stMb;
+        AnnotationItem mb{};
+        mb.type = AnnotationTool::MosaicBrush;
+        mb.strokeWidth = 4.0f;
+        mb.points = { { 100.0f, 100.0f }, { 220.0f, 100.0f } };
+        stMb.Add(mb);
+        mosaicBrushHitOk = (stMb.HitTest({ 160.0f, 104.0f }, 4.0f) == 0) &&
+                           (stMb.HitTest({ 160.0f, 190.0f }, 4.0f) == -1);
+    }
+
     rep << "d2d_offscreen_ok=" << (d2dOk ? 1 : 0) << "\n";
     rep << "bake_ok=" << (bakeOk ? 1 : 0) << "\n";
     rep << "save_png_ok=" << (savePngOk ? 1 : 0) << "\n";
@@ -383,6 +405,8 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     rep << "auto_dba_fallback_a_ok=" << (autoFallbackAOk ? 1 : 0) << "\n";
     rep << "cjk_multispace_ok=" << (cjkMultiSpaceOk ? 1 : 0) << "\n";
     rep << "anno_undo_ok=" << (annoUndoOk ? 1 : 0) << "\n";
+    rep << "mosaic_brush_ok=" << (mosaicBrushHitOk ? 1 : 0) << "\n";
+    rep << "cf_hdrop_mp4_ok=" << (mp4DropCopyOk ? 1 : 0) << "\n";
     rep << "ocr_word_count=" << ocrWordCount << "\n";
     rep << "mem_before_ocr_mb=" << memBeforeOcrMB << "\n";
     rep << "mem_after_tierA_mb=" << memAfterTierAMB << "\n";
@@ -394,7 +418,7 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
 
     return (d2dOk && bakeOk && savePngOk && lassoOk && tierAOk && tierACjkCleanOk && tierBOk && tierDOk &&
             tierDArrayOk && autoPickDOk && autoFallbackBOk && autoFallbackAOk &&
-            cjkMultiSpaceOk && annoUndoOk && recOk && mp4HasFtyp) ? 0 : 1;
+            cjkMultiSpaceOk && annoUndoOk && mosaicBrushHitOk && mp4DropCopyOk && recOk && mp4HasFtyp) ? 0 : 1;
 }
 
 int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args) {
@@ -435,6 +459,24 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
         EditorWindow::Create(hInst, std::move(img), std::move(title), std::move(cb), verifyPng, verifyMs);
     };
 
+    auto showCaptureFeedback = [&](bool copied, int w, int h, const std::wstring& savedPath) {
+        if (!verifyPng.empty()) return;
+        auto s = SettingsStore::LoadSnip();
+        if (!s.showCopyFeedback) return;
+        if (!savedPath.empty()) {
+            auto slash = savedPath.find_last_of(L"\\/");
+            std::wstring fname = (slash == std::wstring::npos) ? savedPath : savedPath.substr(slash + 1);
+            std::wstring pill = copied
+                ? (L"✓ 已复制并保存 " + fname + L" · 点击定位")
+                : (L"✓ 已保存 " + fname + L" · 点击定位");
+            CopyFeedbackWindow::Show(hInst, std::move(pill), savedPath, 1450, onAnyClosed);
+        } else if (copied && w > 0 && h > 0) {
+            wchar_t pill[128]{};
+            swprintf_s(pill, L"✓ 已复制到剪贴板 (%d × %d)", w, h);
+            CopyFeedbackWindow::Show(hInst, pill, L"", 460, onAnyClosed);
+        }
+    };
+
     startCaptureFlow = [&](CaptureMode mode, int delaySec) {
         if (delaySec > 0 && !ShowDelayCountdown(hInst, delaySec)) {
             CheckInteractiveExit(recorder.get());
@@ -460,6 +502,11 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
             OcrPopupWindow::Create(hInst, std::move(res.image), onAnyClosed);
             return;
         }
+        if (res.action == OverlayResult::Action::CopiedOrSaved) {
+            showCaptureFeedback(res.copiedToClipboard, res.outWidth, res.outHeight, res.savedFilePath);
+            CheckInteractiveExit(recorder.get());
+            return;
+        }
         if (res.action == OverlayResult::Action::StartRecord) {
             auto s = SettingsStore::LoadSnip();
             CreateDirectoryW(s.saveDir.c_str(), nullptr);
@@ -467,8 +514,20 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
             bool started = recorder->Start(hInst, res.screenRect, mp4, s.recordFps, s.recordCursor,
                 [&, mp4](bool saved, const std::wstring& path) {
                     if (saved) {
-                        std::wstring selArg = L"/select,\"" + path + L"\"";
-                        ShellExecuteW(nullptr, L"open", L"explorer.exe", selArg.c_str(), nullptr, SW_SHOWNORMAL);
+                        auto curS = SettingsStore::LoadSnip();
+                        bool copiedDrop = false;
+                        if (curS.copyVideoFileOnStop) {
+                            copiedDrop = ClipboardUtil::CopyFileDropList({ path });
+                        }
+                        if (copiedDrop && curS.showCopyFeedback && verifyPng.empty()) {
+                            CopyFeedbackWindow::Show(
+                                hInst,
+                                L"✓ 录屏已复制到剪贴板 (可直接 Ctrl+V 发送) · 点击定位文件",
+                                path, 2200, onAnyClosed);
+                        } else {
+                            std::wstring selArg = L"/select,\"" + path + L"\"";
+                            ShellExecuteW(nullptr, L"open", L"explorer.exe", selArg.c_str(), nullptr, SW_SHOWNORMAL);
+                        }
                     }
                     CheckInteractiveExit(recorder.get());
                 });
@@ -480,7 +539,16 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
 
     // Route initial action
     std::wstring cmd = args.size() >= 2 ? args[1] : L"--capture";
-    if (cmd == L"--capture" || cmd == L"--region") {
+    if (cmd == L"--settings") {
+        int initTab = 0;
+        for (size_t i = 2; i < args.size(); ++i) {
+            if (args[i] == L"--tab-hotkeys") initTab = 1;
+            else if (args[i] == L"--tab-ocr") initTab = 2;
+        }
+        int rc = SettingsWindow::RunModal(hInst, initTab, verifyPng, verifyMs);
+        CoUninitialize();
+        return rc;
+    } else if (cmd == L"--capture" || cmd == L"--region") {
         startCaptureFlow(CaptureMode::Rect, 0);
     } else if (cmd == L"--window") {
         startCaptureFlow(CaptureMode::Window, 0);
@@ -493,6 +561,44 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
     } else if (cmd == L"--delay") {
         int sec = (args.size() >= 3) ? std::max(1, _wtoi(args[2].c_str())) : 3;
         startCaptureFlow(CaptureMode::Rect, sec);
+    } else if (cmd == L"--monitor") {
+        auto s = SettingsStore::LoadSnip();
+        if (s.instantCopyOnRelease) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{ sizeof(mi) };
+            RECT monRc{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+            if (mon && GetMonitorInfoW(mon, &mi)) monRc = mi.rcMonitor;
+            PixelBuffer monImg;
+            if (ScreenCapture::CaptureRectGdi(monRc, monImg, false)) {
+                PixelBuffer outImg = std::move(monImg);
+                if (s.beautifyShadow) {
+                    D2DContext offD2d;
+                    if (offD2d.Initialize(nullptr)) {
+                        PixelBuffer baked;
+                        RectF full{ 0, 0, static_cast<float>(outImg.width), static_cast<float>(outImg.height) };
+                        if (AnnotationStore::BakeComposite(offD2d, outImg, full, {}, {}, true, baked)) {
+                            outImg = std::move(baked);
+                        }
+                    }
+                }
+                bool copied = ClipboardUtil::CopyImage(outImg);
+                std::wstring savedPath;
+                if (s.autoSaveOnCapture) {
+                    CreateDirectoryW(s.saveDir.c_str(), nullptr);
+                    std::wstring fmtExt = s.defaultFormat;
+                    if (_wcsicmp(fmtExt.c_str(), L"webp") == 0 && !ImageCodec::IsWebpEncodeSupported()) fmtExt = L"png";
+                    std::wstring path = MakeUniqueFilePath(s.saveDir, L"LiteSnip", fmtExt);
+                    if (ImageCodec::SaveImageFile(outImg, path, ImageSaveFormat::Auto, s.jpegQuality)) {
+                        savedPath = path;
+                    }
+                }
+                showCaptureFeedback(copied, outImg.width, outImg.height, savedPath);
+            }
+        } else {
+            startCaptureFlow(CaptureMode::CurrentMonitor, 0);
+        }
     } else if (cmd == L"--fullscreen") {
         auto s = SettingsStore::LoadSnip();
         if (s.instantCopyOnRelease) {
@@ -511,18 +617,43 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
                         }
                     }
                 }
-                ClipboardUtil::CopyImage(outImg);
+                bool copied = ClipboardUtil::CopyImage(outImg);
+                std::wstring savedPath;
                 if (s.autoSaveOnCapture) {
                     CreateDirectoryW(s.saveDir.c_str(), nullptr);
                     std::wstring fmtExt = s.defaultFormat;
                     if (_wcsicmp(fmtExt.c_str(), L"webp") == 0 && !ImageCodec::IsWebpEncodeSupported()) fmtExt = L"png";
                     std::wstring path = MakeUniqueFilePath(s.saveDir, L"LiteSnip", fmtExt);
-                    ImageCodec::SaveImageFile(outImg, path, ImageSaveFormat::Auto, s.jpegQuality);
+                    if (ImageCodec::SaveImageFile(outImg, path, ImageSaveFormat::Auto, s.jpegQuality)) {
+                        savedPath = path;
+                    }
                 }
+                showCaptureFeedback(copied, outImg.width, outImg.height, savedPath);
             }
         } else {
             // Instant copy disabled: enter unified Overlay toolbar with full screen pre-selected (same as Region/Window/Lasso)
             startCaptureFlow(CaptureMode::Fullscreen, 0);
+        }
+    } else if (cmd == L"--pin") {
+        PixelBuffer img;
+        if (args.size() >= 3 && args[2] != L"--verify-gui") {
+            DecodedImage dec;
+            if (ImageCodec::LoadImageFile(args[2], dec, 0, false) && !dec.frames.empty()) {
+                img = std::move(dec.frames[0].pixels);
+            }
+        } else {
+            ClipboardUtil::GetImage(img);
+        }
+        if (img.Valid()) {
+            POINT pt{};
+            GetCursorPos(&pt);
+            HMONITOR mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+            MONITORINFO mi{ sizeof(mi) };
+            RECT work{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
+            if (mon && GetMonitorInfoW(mon, &mi)) work = mi.rcWork;
+            int px = Clamp<int>(pt.x - img.width / 2, work.left + 16, std::max<int>(work.left + 16, work.right - img.width - 16));
+            int py = Clamp<int>(pt.y - img.height / 2, work.top + 16, std::max<int>(work.top + 16, work.bottom - img.height - 16));
+            openPin(std::move(img), { px, py });
         }
     } else if (cmd == L"--edit-clipboard") {
         PixelBuffer clip;
@@ -551,7 +682,8 @@ int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args
         openEditor(std::move(img), title);
     }
 
-    if (EditorWindow::ActiveCount() > 0 || PinWindow::ActiveCount() > 0 || OcrPopupWindow::ActiveCount() > 0 || recorder->IsRecording()) {
+    if (EditorWindow::ActiveCount() > 0 || PinWindow::ActiveCount() > 0 ||
+        OcrPopupWindow::ActiveCount() > 0 || CopyFeedbackWindow::ActiveCount() > 0 || recorder->IsRecording()) {
         MSG msg{};
         while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
             TranslateMessage(&msg);
@@ -599,11 +731,14 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, PWSTR, int) {
             L"  LiteSnip.exe --window           智能窗口截图\n"
             L"  LiteSnip.exe --lasso            自由套索截图 (透明 Alpha)\n"
             L"  LiteSnip.exe --ocr              框选 OCR 提字 (D→B→A 自动回退)\n"
+            L"  LiteSnip.exe --monitor          当前光标所在显示器截图\n"
             L"  LiteSnip.exe --fullscreen       全屏截图\n"
             L"  LiteSnip.exe --delay <秒>       延时截图\n"
-            L"  LiteSnip.exe --record           H.264 MP4 区域录屏\n"
+            L"  LiteSnip.exe --record           H.264 MP4 区域录屏 (停止自动复制 MP4)\n"
+            L"  LiteSnip.exe --pin [图片路径]   置顶贴图 (省略路径则贴剪贴板图片)\n"
             L"  LiteSnip.exe --edit [图片路径]  打开矢量标注编辑器\n"
-            L"  LiteSnip.exe --edit-clipboard   编辑剪贴板中的图片\n";
+            L"  LiteSnip.exe --edit-clipboard   编辑剪贴板中的图片\n"
+            L"  LiteSnip.exe --settings         打开按需零常驻图形化设置与 API 验活面板\n";
         if (AttachConsole(ATTACH_PARENT_PROCESS)) {
             std::string u8 = lite::WideToUtf8(helpMsg) + "\r\n";
             DWORD written = 0;

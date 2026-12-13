@@ -17,6 +17,7 @@ constexpr UINT_PTR kSlideTimerId = 302;
 constexpr UINT_PTR kToastTimerId = 303;
 constexpr UINT_PTR kFsHideTimerId = 304;
 constexpr UINT_PTR kVerifyTimerId = 305;
+constexpr UINT_PTR kViewTweenTimerId = 306;
 constexpr UINT WM_APP_VIEW_OCR_DONE = WM_APP + 51;
 
 enum ViewCmd {
@@ -31,7 +32,10 @@ enum ViewCmd {
     VC_FLIP_V,
     VC_EDIT_TOGGLE,
     VC_COMPARE_TOGGLE,
+    VC_COMPARE_MODE_SWITCH,
     VC_OCR,
+    VC_SNIP_ANNOTATE,
+    VC_SNIP_PIN,
     VC_BG_CYCLE,
     VC_FILMSTRIP_TOGGLE,
     VC_INFO_TOGGLE,
@@ -104,12 +108,15 @@ bool ViewerWindow::Create(HINSTANCE hInst, const std::wstring& initialPath) {
     showFilmstrip_ = settings_.showFilmstrip;
     showInfoPanel_ = settings_.showInfoPanel;
 
+    HICON hIconLg = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR | LR_SHARED));
+    HICON hIconSm = static_cast<HICON>(LoadImageW(hInst, MAKEINTRESOURCEW(101), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
     wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = WndProc;
     wc.hInstance = hInst;
-    wc.hIcon = LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    wc.hIcon = hIconLg ? hIconLg : LoadIconW(hInst, MAKEINTRESOURCEW(101));
+    wc.hIconSm = hIconSm ? hIconSm : wc.hIcon;
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kPhotosClass;
     RegisterClassExW(&wc);
@@ -126,6 +133,8 @@ bool ViewerWindow::Create(HINSTANCE hInst, const std::wstring& initialPath) {
         (sw - ww) / 2, (sh - wh) / 2, ww, wh,
         nullptr, nullptr, hInst, this);
     if (!hwnd_) return false;
+    if (wc.hIcon) SendMessageW(hwnd_, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(wc.hIcon));
+    if (wc.hIconSm) SendMessageW(hwnd_, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(wc.hIconSm));
 
     EnableDarkModeForAppMenus(IsSystemDarkMode());
     ApplyWin11WindowStyle(hwnd_, IsSystemDarkMode(), false, true);
@@ -169,11 +178,12 @@ bool ViewerWindow::ConfirmDiscardEdits() {
     return r == IDYES;
 }
 
-void ViewerWindow::ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit) {
+void ViewerWindow::ConfigureVerifyMode(const std::wstring& outPng, UINT closeMs, bool openInfo, bool openEdit, bool openCompare) {
     verifyOutPng_ = outPng;
     verifyPending_ = true;
     if (openInfo && !showInfoPanel_) HandleCommand(VC_INFO_TOGGLE);
     else if (openEdit && !editMode_) HandleCommand(VC_EDIT_TOGGLE);
+    else if (openCompare && !compareMode_) HandleCommand(VC_COMPARE_TOGGLE);
     if (hwnd_) SetTimer(hwnd_, kVerifyTimerId, std::max<UINT>(300, closeMs), nullptr);
 }
 
@@ -244,6 +254,9 @@ void ViewerWindow::LoadFromClipboard() {
 
 void ViewerWindow::LoadCurrentEntry() {
     CancelOcrWorker();
+    StopViewTween();
+    rotAnimDeg_ = 0.0f;
+    compareFlipHold_ = false;
     KillTimer(hwnd_, kAnimTimerId);
     currentBmp_.Reset();
     svgDoc_.Reset();
@@ -400,33 +413,110 @@ RectF ViewerWindow::GetImageScreenRect(int orientedW, int orientedH) const {
     return { cx - dw * 0.5f, cy - dh * 0.5f, cx + dw * 0.5f, cy + dh * 0.5f };
 }
 
-void ViewerWindow::FitToWindow() {
-    fitMode_ = true;
-    pan_ = { 0.0f, 0.0f };
-    if (!currentImg_ || !currentImg_->Valid()) { zoom_ = 1.0f; return; }
+float ViewerWindow::ComputeFitZoom() const {
+    if (!currentImg_ || !currentImg_->Valid()) return 1.0f;
     int ow = 0, oh = 0;
     ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
     RectF vp = GetViewportRect();
-    float availW = std::max(32.0f, (compareMode_ ? vp.Width() * 0.5f : vp.Width()) - 32.0f);
+    bool splitHalf = (compareMode_ && !editMode_ && !compareWipeMode_);
+    float availW = std::max(32.0f, (splitHalf ? vp.Width() * 0.5f : vp.Width()) - 32.0f);
     float availH = std::max(32.0f, vp.Height() - 32.0f);
     float sx = availW / static_cast<float>(std::max(1, ow));
     float sy = availH / static_cast<float>(std::max(1, oh));
-    zoom_ = Clamp(std::min({ 1.0f, sx, sy }), 0.05f, 32.0f);
-    // For SVG or small vector icons, allow fitting up neatly if desired; for raster keep <= 100% by default unless larger than viewport
     if (currentImg_->isSvg) {
-        zoom_ = Clamp(std::min(sx, sy), 0.1f, 8.0f);
+        return Clamp(std::min(sx, sy), 0.1f, 8.0f);
+    }
+    return Clamp(std::min({ 1.0f, sx, sy }), 0.05f, 32.0f);
+}
+
+void ViewerWindow::StartViewTween(float targetZoom, PointF targetPan) {
+    targetZoom_ = Clamp(targetZoom, 0.05f, 32.0f);
+    targetPan_ = targetPan;
+    if (verifyPending_ || !hwnd_ || !IsWindowVisible(hwnd_)) {
+        zoom_ = targetZoom_;
+        pan_ = targetPan_;
+        rotAnimDeg_ = 0.0f;
+        StopViewTween();
+        return;
+    }
+    if (std::fabs(zoom_ - targetZoom_) < 0.0015f &&
+        std::hypot(pan_.x - targetPan_.x, pan_.y - targetPan_.y) < 0.35f &&
+        std::fabs(rotAnimDeg_) < 0.15f) {
+        zoom_ = targetZoom_;
+        pan_ = targetPan_;
+        rotAnimDeg_ = 0.0f;
+        StopViewTween();
+        return;
+    }
+    lastTweenTick_ = GetTickCount64();
+    if (!tweenActive_) {
+        tweenActive_ = true;
+        SetTimer(hwnd_, kViewTweenTimerId, 16, nullptr);
     }
 }
 
-void ViewerWindow::ZoomToActual() {
+void ViewerWindow::StopViewTween() noexcept {
+    if (tweenActive_ && hwnd_) {
+        KillTimer(hwnd_, kViewTweenTimerId);
+    }
+    tweenActive_ = false;
+}
+
+void ViewerWindow::TickViewTween() {
+    if (!tweenActive_) return;
+    ULONGLONG now = GetTickCount64();
+    float dt = Clamp((now - lastTweenTick_) / 1000.0f, 0.004f, 0.050f);
+    lastTweenTick_ = now;
+    float alpha = 1.0f - std::exp(-dt * 26.0f);
+
+    zoom_ = Lerp(zoom_, targetZoom_, alpha);
+    pan_.x = Lerp(pan_.x, targetPan_.x, alpha);
+    pan_.y = Lerp(pan_.y, targetPan_.y, alpha);
+    rotAnimDeg_ = Lerp(rotAnimDeg_, 0.0f, alpha);
+
+    if (std::fabs(zoom_ - targetZoom_) < 0.0015f &&
+        std::hypot(pan_.x - targetPan_.x, pan_.y - targetPan_.y) < 0.35f &&
+        std::fabs(rotAnimDeg_) < 0.15f) {
+        zoom_ = targetZoom_;
+        pan_ = targetPan_;
+        rotAnimDeg_ = 0.0f;
+        StopViewTween();
+    }
+    Render();
+}
+
+void ViewerWindow::FitToWindow(bool animate) {
+    fitMode_ = true;
+    float fz = ComputeFitZoom();
+    if (animate && !verifyPending_) {
+        StartViewTween(fz, { 0.0f, 0.0f });
+    } else {
+        zoom_ = targetZoom_ = fz;
+        pan_ = targetPan_ = { 0.0f, 0.0f };
+        if (std::fabs(rotAnimDeg_) < 0.15f) {
+            rotAnimDeg_ = 0.0f;
+            StopViewTween();
+        }
+    }
+}
+
+void ViewerWindow::ZoomToActual(bool animate) {
     fitMode_ = false;
-    zoom_ = 1.0f;
-    pan_ = { 0.0f, 0.0f };
+    if (animate && !verifyPending_) {
+        StartViewTween(1.0f, { 0.0f, 0.0f });
+    } else {
+        StopViewTween();
+        rotAnimDeg_ = 0.0f;
+        zoom_ = targetZoom_ = 1.0f;
+        pan_ = targetPan_ = { 0.0f, 0.0f };
+    }
     Render();
 }
 
 void ViewerWindow::ZoomAtPoint(float factor, PointF screenPt) {
     if (!currentImg_ || !currentImg_->Valid()) return;
+    StopViewTween();
+    rotAnimDeg_ = 0.0f;
     float oldZoom = zoom_;
     float newZoom = Clamp(oldZoom * factor, 0.05f, 32.0f);
     if (std::fabs(newZoom - oldZoom) < 1e-5f) return;
@@ -434,7 +524,7 @@ void ViewerWindow::ZoomAtPoint(float factor, PointF screenPt) {
     RectF vp = GetViewportRect();
     float vcx = (vp.left + vp.right) * 0.5f;
     float vcy = (vp.top + vp.bottom) * 0.5f;
-    if (compareMode_ && !editMode_) {
+    if (compareMode_ && !editMode_ && !compareWipeMode_) {
         float midX = vcx;
         vcx = (screenPt.x < midX) ? ((vp.left + midX) * 0.5f) : ((midX + vp.right) * 0.5f);
     }
@@ -442,7 +532,8 @@ void ViewerWindow::ZoomAtPoint(float factor, PointF screenPt) {
 
     pan_.x = (screenPt.x - vcx) - (screenPt.x - vcx - pan_.x) * ratio;
     pan_.y = (screenPt.y - vcy) - (screenPt.y - vcy - pan_.y) * ratio;
-    zoom_ = newZoom;
+    zoom_ = targetZoom_ = newZoom;
+    targetPan_ = pan_;
     fitMode_ = false;
     Render();
 }
@@ -504,9 +595,13 @@ void ViewerWindow::LayoutUI() {
     addTop(VC_FLIP_V, IconId::FlipV, L"", L"垂直翻转 (V)", 0, editParams_.flipV, isRaster);
     addSep();
     addTop(VC_EDIT_TOGGLE, IconId::AdjustSliders, L"编辑", L"GPU 实时调色、滤镜、裁剪与缩放 (Ctrl+E)", 66.0f * dpi, editMode_, isRaster);
-    addTop(VC_COMPARE_TOGGLE, IconId::CompareSplit, L"", L"双图同步并排对比 (C；右键可自选第二张图)", 0, compareMode_, hasImg);
+    addTop(VC_COMPARE_TOGGLE, compareWipeMode_ ? IconId::CompareWipe : IconId::CompareSplit, L"",
+        L"双图对比 (C 开启；Tab 切换卷帘叠对/并排分屏；按住空格原位 A/B 闪切)", 0, compareMode_, hasImg);
     addTop(VC_OCR, IconId::OcrText, L"", L"OCR 提取图片文字 (O)", 0, ocrActive_, isRaster);
     addTop(VC_BG_CYCLE, IconId::Checkerboard, L"", L"切换透明背景 (棋盘格/深色/浅色) (B)", 0, false, hasImg);
+    addSep();
+    addTop(VC_SNIP_ANNOTATE, IconId::EditMode, L"", L"送入 LiteSnip 标注编辑器 (Ctrl+Shift+A)", 0, false, hasImg);
+    addTop(VC_SNIP_PIN, IconId::PinScreen, L"", L"送入 LiteSnip 桌面置顶贴图 (Ctrl+Shift+P)", 0, false, hasImg);
 
     // Right-aligned chrome controls
     float rx = w - 10.0f * dpi;
@@ -643,23 +738,29 @@ void ViewerWindow::RenderSingleImage(const RectF& vp, const ThemePalette& pal, f
     int ow = 0, oh = 0;
     ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
     RectF imgRc = GetImageScreenRect(ow, oh);
+    const bool rotatingAnim = (std::fabs(rotAnimDeg_) > 0.05f);
+    D2D1::Matrix3x2F rotAnimMat = rotatingAnim
+        ? D2D1::Matrix3x2F::Rotation(rotAnimDeg_, D2D1::Point2F((imgRc.left + imgRc.right) * 0.5f, (imgRc.top + imgRc.bottom) * 0.5f))
+        : D2D1::Matrix3x2F::Identity();
 
     // Transparency backdrop behind image
-    if (settings_.transparencyBg == 0) ui::DrawCheckerboard(d2d_, imgRc, 10.0f * dpi, pal.dark);
-    else if (settings_.transparencyBg == 1) dc->FillRectangle(ToD2D(imgRc), d2d_.SolidBrush(ColorF::FromHex(0x101012)));
-    else dc->FillRectangle(ToD2D(imgRc), d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF)));
+    if (!rotatingAnim) {
+        if (settings_.transparencyBg == 0) ui::DrawCheckerboard(d2d_, imgRc, 10.0f * dpi, pal.dark);
+        else if (settings_.transparencyBg == 1) dc->FillRectangle(ToD2D(imgRc), d2d_.SolidBrush(ColorF::FromHex(0x101012)));
+        else dc->FillRectangle(ToD2D(imgRc), d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF)));
+    }
 
     if (currentImg_->isSvg && svgDoc_) {
-        dc->PushAxisAlignedClip(ToD2D(imgRc), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(imgRc.left, imgRc.top));
+        if (!rotatingAnim) dc->PushAxisAlignedClip(ToD2D(imgRc), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(imgRc.left, imgRc.top) * rotAnimMat);
         dc->DrawSvgDocument(svgDoc_.Get());
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc->PopAxisAlignedClip();
+        if (!rotatingAnim) dc->PopAxisAlignedClip();
     } else if (currentBmp_) {
         auto oriMat = ImagePipeline::BuildOrientationMatrix(currentImg_->Width(), currentImg_->Height(), editParams_);
-        auto viewMat = D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(imgRc.left, imgRc.top);
+        auto viewMat = D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(imgRc.left, imgRc.top) * rotAnimMat;
 
-        dc->PushAxisAlignedClip(ToD2D(imgRc), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        if (!rotatingAnim) dc->PushAxisAlignedClip(ToD2D(imgRc), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         dc->SetTransform(oriMat * viewMat);
 
         auto interp = (zoom_ >= 3.0f) ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_LINEAR;
@@ -675,7 +776,7 @@ void ViewerWindow::RenderSingleImage(const RectF& vp, const ThemePalette& pal, f
                 1.0f, interp);
         }
         dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        dc->PopAxisAlignedClip();
+        if (!rotatingAnim) dc->PopAxisAlignedClip();
 
         // Pixel grid when zoomed >= 600%
         if (settings_.pixelGridWhenZoomed && zoom_ >= 6.0f) {
@@ -758,40 +859,137 @@ void ViewerWindow::RenderSingleImage(const RectF& vp, const ThemePalette& pal, f
 
 void ViewerWindow::RenderCompareImages(const RectF& vp, const ThemePalette& pal, float dpi) {
     auto* dc = d2d_.DC();
-    float midX = (vp.left + vp.right) * 0.5f;
-    RectF leftVp{ vp.left, vp.top, midX - 2.0f, vp.bottom };
-    RectF rightVp{ midX + 2.0f, vp.top, vp.right, vp.bottom };
 
-    auto drawPane = [&](const RectF& pane, ID2D1Bitmap1* bmp, ID2D1SvgDocument* svg, int imgW, int imgH, const std::wstring& title) {
-        dc->PushAxisAlignedClip(ToD2D(pane), D2D1_ANTIALIAS_MODE_ALIASED);
-        if (svg && imgW > 0 && imgH > 0) {
-            float cx = (pane.left + pane.right) * 0.5f + pan_.x;
-            float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
-            float dw = imgW * zoom_, dh = imgH * zoom_;
-            dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(cx - dw * 0.5f, cy - dh * 0.5f));
-            dc->DrawSvgDocument(svg);
-            dc->SetTransform(D2D1::Matrix3x2F::Identity());
-        } else if (bmp) {
-            auto sz = bmp->GetSize();
-            float cx = (pane.left + pane.right) * 0.5f + pan_.x;
-            float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
-            RectF dst{ cx - sz.width * zoom_ * 0.5f, cy - sz.height * zoom_ * 0.5f,
-                       cx + sz.width * zoom_ * 0.5f, cy + sz.height * zoom_ * 0.5f };
-            dc->DrawBitmap(bmp, ToD2D(dst), 1.0f, D2D1_INTERPOLATION_MODE_LINEAR);
+    ID2D1Bitmap1* bmpA = currentBmp_.Get();
+    ID2D1SvgDocument* svgA = svgDoc_.Get();
+    int wA = currentImg_ ? currentImg_->Width() : 0;
+    int hA = currentImg_ ? currentImg_->Height() : 0;
+    std::wstring titleA = L"A · " + (currentImg_ ? currentImg_->meta.fileName : std::wstring(L"当前图"));
+
+    ID2D1Bitmap1* bmpB = compareBmp_.Get();
+    ID2D1SvgDocument* svgB = compareSvgDoc_.Get();
+    int wB = compareImg_ ? compareImg_->Width() : 0;
+    int hB = compareImg_ ? compareImg_->Height() : 0;
+    std::wstring titleB = L"B · " + (compareImg_ ? compareImg_->meta.fileName : std::wstring(L"对比图 (右键自选)"));
+
+    if (compareFlipHold_) {
+        std::swap(bmpA, bmpB);
+        std::swap(svgA, svgB);
+        std::swap(wA, wB);
+        std::swap(hA, hB);
+        std::swap(titleA, titleB);
+    }
+
+    auto interp = (zoom_ >= 3.0f) ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR : D2D1_INTERPOLATION_MODE_LINEAR;
+
+    if (compareWipeMode_) {
+        float splitX = vp.left + vp.Width() * Clamp(wipeRatio_, 0.02f, 0.98f);
+        float cx = (vp.left + vp.right) * 0.5f + pan_.x;
+        float cy = (vp.top + vp.bottom) * 0.5f + pan_.y;
+        int refW = (wA > 0) ? wA : wB;
+        int refH = (hA > 0) ? hA : hB;
+        RectF refDst{
+            cx - refW * zoom_ * 0.5f, cy - refH * zoom_ * 0.5f,
+            cx + refW * zoom_ * 0.5f, cy + refH * zoom_ * 0.5f
+        };
+
+        auto drawSuperimposed = [&](const RectF& clipRc, ID2D1Bitmap1* bmp, ID2D1SvgDocument* svg, int iw, int ih) {
+            if (clipRc.Empty()) return;
+            dc->PushAxisAlignedClip(ToD2D(clipRc), D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            if (svg && iw > 0 && ih > 0) {
+                float sx = refDst.Width() / std::max(1.0f, static_cast<float>(iw));
+                float sy = refDst.Height() / std::max(1.0f, static_cast<float>(ih));
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy) * D2D1::Matrix3x2F::Translation(refDst.left, refDst.top));
+                dc->DrawSvgDocument(svg);
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            } else if (bmp) {
+                dc->DrawBitmap(bmp, ToD2D(refDst), 1.0f, interp);
+            }
+            dc->PopAxisAlignedClip();
+        };
+
+        if (!refDst.Empty()) {
+            if (settings_.transparencyBg == 0) ui::DrawCheckerboard(d2d_, refDst, 10.0f * dpi, pal.dark);
+            else if (settings_.transparencyBg == 1) dc->FillRectangle(ToD2D(refDst), d2d_.SolidBrush(ColorF::FromHex(0x101012)));
+            else dc->FillRectangle(ToD2D(refDst), d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF)));
         }
-        RectF pill{ pane.left + 12.0f * dpi, pane.top + 10.0f * dpi, std::min(pane.right - 12.0f * dpi, pane.left + 260.0f * dpi), pane.top + 36.0f * dpi };
-        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(pill), 6.0f, 6.0f), d2d_.SolidBrush(ColorF::FromHex(0x141418, 0.80f)));
-        d2d_.DrawTextSimple(title, pill.Inflated(-8.0f * dpi, 0), 12.0f * dpi, ColorF::FromHex(0xFFFFFF), DWRITE_FONT_WEIGHT_MEDIUM);
-        dc->PopAxisAlignedClip();
-    };
 
-    drawPane(leftVp, currentBmp_.Get(), svgDoc_.Get(),
-        currentImg_ ? currentImg_->Width() : 0, currentImg_ ? currentImg_->Height() : 0,
-        currentImg_ ? currentImg_->meta.fileName : L"图 A");
-    drawPane(rightVp, compareBmp_.Get(), compareSvgDoc_.Get(),
-        compareImg_ ? compareImg_->Width() : 0, compareImg_ ? compareImg_->Height() : 0,
-        compareImg_ ? compareImg_->meta.fileName : L"图 B (右键可选)");
-    dc->DrawLine(D2D1::Point2F(midX, vp.top), D2D1::Point2F(midX, vp.bottom), d2d_.SolidBrush(pal.accent), 2.0f);
+        drawSuperimposed({ vp.left, vp.top, splitX, vp.bottom }, bmpA, svgA, wA, hA);
+        drawSuperimposed({ splitX, vp.top, vp.right, vp.bottom }, bmpB, svgB, wB, hB);
+
+        // Wipe divider line + center draggable handle
+        dc->DrawLine(D2D1::Point2F(splitX, vp.top), D2D1::Point2F(splitX, vp.bottom),
+            d2d_.SolidBrush(ColorF{ 0, 0, 0, 0.45f }), 4.0f);
+        dc->DrawLine(D2D1::Point2F(splitX, vp.top), D2D1::Point2F(splitX, vp.bottom),
+            d2d_.SolidBrush(pal.accent), 2.0f);
+
+        float handleY = (vp.top + vp.bottom) * 0.5f;
+        float hr = 16.0f * dpi;
+        bool nearHandle = draggingWipe_ || (std::fabs(mousePos_.x - splitX) <= 18.0f * dpi && vp.Contains(mousePos_.x, mousePos_.y));
+        D2D1_ELLIPSE knob = D2D1::Ellipse(D2D1::Point2F(splitX, handleY), hr, hr);
+        dc->FillEllipse(knob, d2d_.SolidBrush(nearHandle ? pal.accent : ColorF::FromHex(0x181A20, 0.90f)));
+        dc->DrawEllipse(knob, d2d_.SolidBrush(ColorF::FromHex(0xFFFFFF, 0.92f)), 1.6f);
+        RectF icRc{ splitX - 10.0f * dpi, handleY - 10.0f * dpi, splitX + 10.0f * dpi, handleY + 10.0f * dpi };
+        DrawVectorIcon(d2d_, IconId::CompareWipe, icRc, ColorF::FromHex(0xFFFFFF));
+
+        // Left / Right image badges
+        RectF pillL{ vp.left + 12.0f * dpi, vp.top + 10.0f * dpi, std::min(vp.right - 12.0f * dpi, vp.left + 230.0f * dpi), vp.top + 36.0f * dpi };
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(pillL), 6.0f, 6.0f), d2d_.SolidBrush(ColorF::FromHex(0x141418, 0.80f)));
+        d2d_.DrawTextSimple(titleA, pillL.Inflated(-8.0f * dpi, 0), 12.0f * dpi, ColorF::FromHex(0xFFFFFF), DWRITE_FONT_WEIGHT_MEDIUM);
+
+        RectF pillR{ std::max(vp.left + 12.0f * dpi, vp.right - 230.0f * dpi), vp.top + 10.0f * dpi, vp.right - 12.0f * dpi, vp.top + 36.0f * dpi };
+        dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(pillR), 6.0f, 6.0f), d2d_.SolidBrush(ColorF::FromHex(0x141418, 0.80f)));
+        d2d_.DrawTextSimple(titleB, pillR.Inflated(-8.0f * dpi, 0), 12.0f * dpi, ColorF::FromHex(0xFFFFFF),
+            DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_TRAILING);
+    } else {
+        float midX = (vp.left + vp.right) * 0.5f;
+        RectF leftVp{ vp.left, vp.top, midX - 2.0f, vp.bottom };
+        RectF rightVp{ midX + 2.0f, vp.top, vp.right, vp.bottom };
+
+        auto drawPane = [&](const RectF& pane, ID2D1Bitmap1* bmp, ID2D1SvgDocument* svg, int imgW, int imgH, const std::wstring& title) {
+            dc->PushAxisAlignedClip(ToD2D(pane), D2D1_ANTIALIAS_MODE_ALIASED);
+            if (svg && imgW > 0 && imgH > 0) {
+                float cx = (pane.left + pane.right) * 0.5f + pan_.x;
+                float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
+                float dw = imgW * zoom_, dh = imgH * zoom_;
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(zoom_, zoom_) * D2D1::Matrix3x2F::Translation(cx - dw * 0.5f, cy - dh * 0.5f));
+                dc->DrawSvgDocument(svg);
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            } else if (bmp) {
+                auto sz = bmp->GetSize();
+                float cx = (pane.left + pane.right) * 0.5f + pan_.x;
+                float cy = (pane.top + pane.bottom) * 0.5f + pan_.y;
+                RectF dst{ cx - sz.width * zoom_ * 0.5f, cy - sz.height * zoom_ * 0.5f,
+                           cx + sz.width * zoom_ * 0.5f, cy + sz.height * zoom_ * 0.5f };
+                dc->DrawBitmap(bmp, ToD2D(dst), 1.0f, interp);
+            }
+            RectF pill{ pane.left + 12.0f * dpi, pane.top + 10.0f * dpi, std::min(pane.right - 12.0f * dpi, pane.left + 230.0f * dpi), pane.top + 36.0f * dpi };
+            dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(pill), 6.0f, 6.0f), d2d_.SolidBrush(ColorF::FromHex(0x141418, 0.80f)));
+            d2d_.DrawTextSimple(title, pill.Inflated(-8.0f * dpi, 0), 12.0f * dpi, ColorF::FromHex(0xFFFFFF), DWRITE_FONT_WEIGHT_MEDIUM);
+            dc->PopAxisAlignedClip();
+        };
+
+        drawPane(leftVp, bmpA, svgA, wA, hA, titleA);
+        drawPane(rightVp, bmpB, svgB, wB, hB, titleB);
+        dc->DrawLine(D2D1::Point2F(midX, vp.top), D2D1::Point2F(midX, vp.bottom), d2d_.SolidBrush(pal.accent), 2.0f);
+    }
+
+    // Floating top-center compare mode switcher pill
+    float pw = 286.0f * dpi;
+    float ph = 28.0f * dpi;
+    float px = (vp.left + vp.right - pw) * 0.5f;
+    float py = vp.top + 10.0f * dpi;
+    comparePillRect_ = { px, py, px + pw, py + ph };
+    bool pillHov = comparePillRect_.Contains(mousePos_.x, mousePos_.y);
+    dc->FillRoundedRectangle(D2D1::RoundedRect(ToD2D(comparePillRect_), 14.0f * dpi, 14.0f * dpi),
+        d2d_.SolidBrush(pillHov ? pal.accent.WithAlpha(0.92f) : ColorF::FromHex(0x181A22, 0.86f)));
+    dc->DrawRoundedRectangle(D2D1::RoundedRect(ToD2D(comparePillRect_), 14.0f * dpi, 14.0f * dpi),
+        d2d_.SolidBrush(pal.borderStrong), 1.0f);
+    const wchar_t* modeTxt = compareWipeMode_
+        ? (compareFlipHold_ ? L"⇄ 卷帘叠对 [已闪切 B↔A] · Tab 切并排" : L"⇄ 卷帘叠对 · Tab 切并排 · 按住空格闪切")
+        : (compareFlipHold_ ? L"◫ 并排分屏 [已闪切 B↔A] · Tab 切卷帘" : L"◫ 并排分屏 · Tab 切卷帘 · 按住空格闪切");
+    d2d_.DrawTextSimple(modeTxt, comparePillRect_, 11.5f * dpi, ColorF::FromHex(0xFFFFFF),
+        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_PARAGRAPH_ALIGNMENT_CENTER, false);
 }
 
 void ViewerWindow::RenderMinimap(const RectF& vp, const RectF& imgRc, const ThemePalette& pal, float dpi) {
@@ -1251,6 +1449,76 @@ void ViewerWindow::ApplyCropAspect(float aspect) {
     Render();
 }
 
+void ViewerWindow::LaunchSiblingLiteSnip(bool pinMode) {
+    if (!currentImg_ || !currentImg_->Valid()) return;
+    std::wstring snipExe = GetExeDir() + L"\\LiteSnip.exe";
+    if (GetFileAttributesW(snipExe.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        toast_.Show(L"未找到同目录下的 LiteSnip.exe", 2200, true);
+        SetTimer(hwnd_, kToastTimerId, 2300, nullptr);
+        Render();
+        return;
+    }
+
+    std::wstring targetPath;
+    const auto* entry = scanner_.CurrentEntry();
+    bool canUseDirectFile = (!currentImg_->isSvg && !editParams_.HasAnyChanges() &&
+                             entry != nullptr && currentImg_->frames.size() == 1);
+    if (canUseDirectFile) {
+        targetPath = entry->path;
+    } else {
+        PixelBuffer handoffPb;
+        if (currentImg_->isSvg && svgDoc_) {
+            int rw = Clamp(static_cast<int>(std::lround(currentImg_->Width() * std::max(1.0f, zoom_))), 64, 4096);
+            int rh = Clamp(static_cast<int>(std::lround(currentImg_->Height() * std::max(1.0f, zoom_))), 64, 4096);
+            d2d_.RenderOffscreen(rw, rh, [&](ID2D1DeviceContext5* dc) {
+                dc->Clear(D2D1::ColorF(0, 0.0f));
+                float sx = static_cast<float>(rw) / std::max(1, currentImg_->Width());
+                float sy = static_cast<float>(rh) / std::max(1, currentImg_->Height());
+                dc->SetTransform(D2D1::Matrix3x2F::Scale(sx, sy));
+                dc->DrawSvgDocument(svgDoc_.Get());
+                dc->SetTransform(D2D1::Matrix3x2F::Identity());
+            }, handoffPb);
+        } else if (!currentImg_->frames.empty()) {
+            if (editParams_.HasAnyChanges()) {
+                ImagePipeline::BakeEditedImage(d2d_, currentImg_->frames[currentFrameIdx_].pixels, editParams_, handoffPb);
+            } else {
+                handoffPb = currentImg_->frames[currentFrameIdx_].pixels;
+            }
+        }
+
+        if (handoffPb.Valid()) {
+            wchar_t tmpDir[MAX_PATH]{};
+            DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+            std::wstring dir = (n > 0 && n < MAX_PATH) ? std::wstring(tmpDir, n) : GetLocalAppDataDir();
+            if (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+            targetPath = dir + L"\\LitePhotos_Snip_" + std::to_wstring(GetTickCount64()) + L".png";
+            if (!ImageCodec::SaveImageFile(handoffPb, targetPath, ImageSaveFormat::Png)) {
+                targetPath.clear();
+            }
+        }
+    }
+
+    if (targetPath.empty()) {
+        toast_.Show(L"无法准备联动图像缓存", 2000, true);
+        SetTimer(hwnd_, kToastTimerId, 2100, nullptr);
+        Render();
+        return;
+    }
+
+    std::wstring cmd = L"\"" + snipExe + L"\" " + (pinMode ? L"--pin \"" : L"--edit \"") + targetPath + L"\"";
+    STARTUPINFOW si{ sizeof(si) };
+    PROCESS_INFORMATION pi{};
+    if (CreateProcessW(snipExe.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        toast_.Show(pinMode ? L"已送入 LiteSnip 桌面置顶贴图" : L"已送入 LiteSnip 标注编辑器", 1800);
+    } else {
+        toast_.Show(L"启动 LiteSnip 失败", 2000, true);
+    }
+    SetTimer(hwnd_, kToastTimerId, 1900, nullptr);
+    Render();
+}
+
 void ViewerWindow::HandleCommand(int cmd) {
     if (cmd >= VC_PRESET_BASE && cmd < VC_PRESET_BASE + 7) {
         editParams_.preset = static_cast<PhotoFilterPreset>(cmd - VC_PRESET_BASE);
@@ -1264,10 +1532,26 @@ void ViewerWindow::HandleCommand(int cmd) {
     case VC_OPEN: OpenFileDialog(); return;
     case VC_ZOOM_IN: ZoomAtPoint(1.25f, { (GetViewportRect().left + GetViewportRect().right) * 0.5f, (GetViewportRect().top + GetViewportRect().bottom) * 0.5f }); return;
     case VC_ZOOM_OUT: ZoomAtPoint(1.0f / 1.25f, { (GetViewportRect().left + GetViewportRect().right) * 0.5f, (GetViewportRect().top + GetViewportRect().bottom) * 0.5f }); return;
-    case VC_ZOOM_FIT: FitToWindow(); LayoutUI(); Render(); return;
-    case VC_ZOOM_100: ZoomToActual(); LayoutUI(); Render(); return;
-    case VC_ROT_L: editParams_.rotationQuarter = (editParams_.rotationQuarter + 3) % 4; ocrActive_ = false; if (fitMode_) FitToWindow(); Render(); return;
-    case VC_ROT_R: editParams_.rotationQuarter = (editParams_.rotationQuarter + 1) % 4; ocrActive_ = false; if (fitMode_) FitToWindow(); Render(); return;
+    case VC_ZOOM_FIT: FitToWindow(true); LayoutUI(); Render(); return;
+    case VC_ZOOM_100: ZoomToActual(true); LayoutUI(); return;
+    case VC_ROT_L:
+        editParams_.rotationQuarter = (editParams_.rotationQuarter + 3) % 4;
+        ocrActive_ = false;
+        if (!verifyPending_) rotAnimDeg_ = Clamp(rotAnimDeg_ + 90.0f, -180.0f, 180.0f);
+        if (fitMode_) FitToWindow(true);
+        else StartViewTween(zoom_, pan_);
+        Render();
+        return;
+    case VC_ROT_R:
+        editParams_.rotationQuarter = (editParams_.rotationQuarter + 1) % 4;
+        ocrActive_ = false;
+        if (!verifyPending_) rotAnimDeg_ = Clamp(rotAnimDeg_ - 90.0f, -180.0f, 180.0f);
+        if (fitMode_) FitToWindow(true);
+        else StartViewTween(zoom_, pan_);
+        Render();
+        return;
+    case VC_SNIP_ANNOTATE: LaunchSiblingLiteSnip(false); return;
+    case VC_SNIP_PIN:      LaunchSiblingLiteSnip(true);  return;
     case VC_FLIP_H: editParams_.flipH = !editParams_.flipH; ocrActive_ = false; LayoutUI(); Render(); return;
     case VC_FLIP_V: editParams_.flipV = !editParams_.flipV; ocrActive_ = false; LayoutUI(); Render(); return;
     case VC_EDIT_TOGGLE:
@@ -1291,10 +1575,20 @@ void ViewerWindow::HandleCommand(int cmd) {
             compareSvgDoc_.Reset();
             compareImg_.reset();
             compareCustomPath_.clear();
+            compareFlipHold_ = false;
+            draggingWipe_ = false;
         }
         LayoutUI();
-        if (fitMode_) FitToWindow();
+        if (fitMode_) FitToWindow(true);
         Render();
+        return;
+    case VC_COMPARE_MODE_SWITCH:
+        if (compareMode_) {
+            compareWipeMode_ = !compareWipeMode_;
+            LayoutUI();
+            if (fitMode_) FitToWindow(true);
+            Render();
+        }
         return;
     case VC_OCR: RunOcr(); return;
     case VC_BG_CYCLE:
@@ -1398,6 +1692,8 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
     AppendMenuW(menu, MF_STRING, VC_CTX_PASTE_CLIP, L"粘贴剪贴板图片 (Ctrl+V)");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, VC_COPY, L"复制图像 (Ctrl+C)");
+    AppendMenuW(menu, MF_STRING, VC_SNIP_ANNOTATE, L"送入 LiteSnip 标注编辑器... (Ctrl+Shift+A)");
+    AppendMenuW(menu, MF_STRING, VC_SNIP_PIN, L"送入 LiteSnip 桌面置顶贴图 (Ctrl+Shift+P)");
     if (scanner_.CurrentEntry()) {
         AppendMenuW(menu, MF_STRING, VC_CTX_COPY_PATH, L"复制文件路径 (Ctrl+Shift+C)");
         AppendMenuW(menu, MF_STRING, VC_CTX_OPEN_EXPLORER, L"在资源管理器中显示");
@@ -1418,7 +1714,10 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
         AppendMenuW(menu, MF_STRING, VC_CTX_OCR_COPY_ALL, L"复制全部 OCR 识别文字");
     }
     AppendMenuW(menu, MF_STRING | (editMode_ ? MF_CHECKED : 0), VC_EDIT_TOGGLE, L"GPU 编辑与裁剪面板");
-    AppendMenuW(menu, MF_STRING | (compareMode_ ? MF_CHECKED : 0), VC_COMPARE_TOGGLE, L"双图并排对比");
+    AppendMenuW(menu, MF_STRING | (compareMode_ ? MF_CHECKED : 0), VC_COMPARE_TOGGLE, L"双图对比模式 (C)");
+    if (compareMode_) {
+        AppendMenuW(menu, MF_STRING | (compareWipeMode_ ? MF_CHECKED : 0), VC_COMPARE_MODE_SWITCH, L"卷帘分割线叠对 (Tab 切换并排分屏)");
+    }
     AppendMenuW(menu, MF_STRING, VC_CTX_COMPARE_PICK, L"选择对比的第二张图片...");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
 
@@ -1484,10 +1783,22 @@ void ViewerWindow::ShowContextMenu(POINT ptScreen) {
     case VC_CTX_OCR_TIER_A:    ocrTier_ = OcrTier::TierA_WinNative; RunOcr(true); break;
     case VC_CTX_OCR_TIER_B:    ocrTier_ = OcrTier::TierB_OnnxPPOCR; RunOcr(true); break;
     case VC_CTX_OCR_TIER_D:    ocrTier_ = OcrTier::TierD_VisionApi; RunOcr(true); break;
-    case VC_CTX_OCR_OPEN_INI:
+    case VC_CTX_OCR_OPEN_INI: {
+        std::wstring snipExe = GetExeDir() + L"\\LiteSnip.exe";
+        if (GetFileAttributesW(snipExe.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            std::wstring cmdStr = L"\"" + snipExe + L"\" --settings --tab-ocr";
+            STARTUPINFOW si{ sizeof(si) };
+            PROCESS_INFORMATION pi{};
+            if (CreateProcessW(snipExe.c_str(), cmdStr.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+                CloseHandle(pi.hThread);
+                CloseHandle(pi.hProcess);
+                break;
+            }
+        }
         SettingsStore::EnsureOcrIniTemplate();
         ShellExecuteW(hwnd_, L"open", L"notepad.exe", (L"\"" + SettingsStore::GetIniPath() + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
         break;
+    }
     case VC_CTX_COMPARE_PICK:
         PickCompareImageDialog();
         break;
@@ -1586,6 +1897,8 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_CAPTURECHANGED:
         compareOriginalHold_ = false;
+        compareFlipHold_ = false;
+        draggingWipe_ = false;
         activeSliderIdx_ = -1;
         draggingCrop_ = false;
         cropDragCorner_ = -1;
@@ -1678,14 +1991,24 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
 
+        // Dragging compare wipe divider
+        if (draggingWipe_ && compareMode_ && compareWipeMode_) {
+            RectF vp = GetViewportRect();
+            wipeRatio_ = Clamp((mx - vp.left) / std::max(1.0f, vp.Width()), 0.02f, 0.98f);
+            InvalidateRect(hwnd_, nullptr, FALSE);
+            return 0;
+        }
+
         // Dragging minimap navigator
         if (draggingMinimap_ && !minimapRect_.Empty() && currentImg_) {
+            StopViewTween();
             int ow = 0, oh = 0;
             ImagePipeline::GetOrientedSize(currentImg_->Width(), currentImg_->Height(), editParams_, ow, oh);
             float u = Clamp((mx - minimapRect_.left) / minimapRect_.Width(), 0.0f, 1.0f);
             float v = Clamp((my - minimapRect_.top) / minimapRect_.Height(), 0.0f, 1.0f);
             pan_.x = (0.5f - u) * ow * zoom_;
             pan_.y = (0.5f - v) * oh * zoom_;
+            targetPan_ = pan_;
             fitMode_ = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -1693,8 +2016,10 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
         // Panning zoomed image
         if (panning_) {
+            StopViewTween();
             pan_.x += mx - lastDragPt_.x;
             pan_.y += my - lastDragPt_.y;
+            targetPan_ = pan_;
             lastDragPt_ = { static_cast<LONG>(mx), static_cast<LONG>(my) };
             fitMode_ = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
@@ -1725,6 +2050,15 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (std::fabs(mx - (nextNavRect_.left + nextNavRect_.right) * 0.5f) < 96.0f * dpi) {
                 navMask |= 4;
                 if (nextNavRect_.Contains(mx, my)) navMask |= 8;
+            }
+        }
+
+        if (compareMode_ && !editMode_ && GetViewportRect().Contains(mx, my)) {
+            if (comparePillRect_.Contains(mx, my)) navMask |= 16;
+            if (compareWipeMode_) {
+                RectF vp = GetViewportRect();
+                float splitX = vp.left + vp.Width() * Clamp(wipeRatio_, 0.02f, 0.98f);
+                if (std::fabs(mx - splitX) <= 18.0f * dpi) navMask |= 32;
             }
         }
 
@@ -1861,6 +2195,23 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
 
+        // Compare mode top switcher pill & wipe slider grab
+        if (compareMode_ && !editMode_ && GetViewportRect().Contains(mx, my)) {
+            if (comparePillRect_.Contains(mx, my)) {
+                HandleCommand(VC_COMPARE_MODE_SWITCH);
+                return 0;
+            }
+            if (compareWipeMode_) {
+                RectF vp = GetViewportRect();
+                float splitX = vp.left + vp.Width() * Clamp(wipeRatio_, 0.02f, 0.98f);
+                if (std::fabs(mx - splitX) <= 18.0f * dpi) {
+                    draggingWipe_ = true;
+                    SetCapture(hwnd_);
+                    return 0;
+                }
+            }
+        }
+
         // Default canvas pan
         if (GetViewportRect().Contains(mx, my)) {
             panning_ = true;
@@ -1881,6 +2232,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (activeSliderIdx_ >= 0) { activeSliderIdx_ = -1; ReleaseCapture(); Render(); return 0; }
+        if (draggingWipe_) { draggingWipe_ = false; ReleaseCapture(); Render(); return 0; }
         if (draggingCrop_) { draggingCrop_ = false; cropDragCorner_ = -1; ReleaseCapture(); Render(); return 0; }
         if (draggingMinimap_) { draggingMinimap_ = false; ReleaseCapture(); return 0; }
         if (panning_) { panning_ = false; ReleaseCapture(); return 0; }
@@ -1933,10 +2285,10 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 }
             }
         }
-        // Double click canvas toggles Fit <-> 100%
+        // Double click canvas toggles Fit <-> 100% smoothly
         if (GetViewportRect().Contains(mx, my)) {
-            if (fitMode_) ZoomToActual();
-            else { FitToWindow(); Render(); }
+            if (fitMode_) ZoomToActual(true);
+            else { FitToWindow(true); LayoutUI(); Render(); }
         }
         return 0;
     }
@@ -1992,7 +2344,18 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_F11) { ToggleFullscreen(); return 0; }
         if (wp == VK_F5) { ToggleSlideshow(); return 0; }
         if (wp == VK_DELETE) { DeleteCurrentToRecycleBin(); return 0; }
+        if (wp == VK_TAB && compareMode_ && !editMode_) {
+            HandleCommand(VC_COMPARE_MODE_SWITCH);
+            return 0;
+        }
         if (wp == VK_SPACE) {
+            if (compareMode_ && !editMode_ && !(currentImg_ && currentImg_->isAnimated)) {
+                if (!compareFlipHold_) {
+                    compareFlipHold_ = true;
+                    Render();
+                }
+                return 0;
+            }
             if (currentImg_ && currentImg_->isAnimated) HandleCommand(VC_ANIM_PLAY);
             else Navigate(1);
             return 0;
@@ -2006,6 +2369,8 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == VK_OEM_5 && editMode_) { compareOriginalHold_ = true; Render(); return 0; } // '\'
 
         if (ctrl) {
+            if (shift && wp == 'A') { LaunchSiblingLiteSnip(false); return 0; }
+            if (shift && wp == 'P') { LaunchSiblingLiteSnip(true);  return 0; }
             if (wp == 'O') { OpenFileDialog(); return 0; }
             if (wp == 'V') { LoadFromClipboard(); return 0; }
             if (wp == 'C' && shift && scanner_.CurrentEntry()) {
@@ -2041,10 +2406,25 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             Render();
             return 0;
         }
+        if (wp == VK_SPACE && compareFlipHold_) {
+            compareFlipHold_ = false;
+            Render();
+            return 0;
+        }
         break;
 
+    case WM_KILLFOCUS:
+        if (compareFlipHold_ || compareOriginalHold_) {
+            compareFlipHold_ = false;
+            compareOriginalHold_ = false;
+            Render();
+        }
+        return 0;
+
     case WM_TIMER:
-        if (wp == kAnimTimerId) {
+        if (wp == kViewTweenTimerId) {
+            TickViewTween();
+        } else if (wp == kAnimTimerId) {
             StepAnimFrame(1);
             UpdateAnimTimer();
         } else if (wp == kSlideTimerId) {
@@ -2081,6 +2461,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_DESTROY:
         CancelOcrWorker();
+        StopViewTween();
         KillTimer(hwnd_, kAnimTimerId);
         KillTimer(hwnd_, kSlideTimerId);
         KillTimer(hwnd_, kToastTimerId);
