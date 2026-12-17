@@ -6,8 +6,8 @@
 
 | v0.3.0 下载 | 体积 | 说明 |
 | --- | ---: | --- |
-| [**LiteSnip.exe**（单文件截图）](https://github.com/AliceJump/LiteWinTools/releases/latest/download/LiteSnip.exe) | ~909 KiB | 单个 EXE 即可运行。含全局热键接管、按需零常驻图形化设置与视觉 API 验活面板（`--settings`）、选区/单屏/套索/全屏统一即拷即退与 460ms 免焦点确认胶囊、涂抹式打码画笔与滚轮无级粗细/字号、幽灵鼠标穿透置顶贴图、录屏结束自动复制 MP4（`CF_HDROP`），以及 D→B→A 三层异步隔离 OCR（带原图对照预览）。 |
-| [**LitePhotos.exe**（单文件看图）](https://github.com/AliceJump/LiteWinTools/releases/latest/download/LitePhotos.exe) | ~756 KiB | 单个 EXE 即可运行。支持 15+ 种主流与专业图片格式、Direct2D 原生 SVG 矢量渲染、~125ms 阻尼缩放/旋转微动效（静止 0% CPU）、GPU 实时调色与滤镜裁剪、双图**卷帘分割线叠对（Wipe Slider）+ 按住空格原位 A/B 闪切**、一键送入 `LiteSnip` 标注/贴图、EXIF 直方图与异步隔离 OCR。 |
+| [**LiteSnip.exe**（单文件截图）](https://github.com/AliceJump/LiteWinTools/releases/latest/download/LiteSnip.exe) | ~981 KiB | 单个 EXE 即可运行。含全局热键接管、HDR 显示器 scRGB 自动色调映射、按需零常驻图形化设置与视觉 API 验活面板（`--settings`，支持 DPAPI 密钥加密）、选区/单屏/套索/全屏统一即拷即退与 460ms 免焦点确认胶囊、涂抹式打码画笔与滚轮无级粗细/字号、幽灵鼠标穿透置顶贴图、录屏结束自动复制 MP4（`CF_HDROP`），以及 D→B→A 三层异步隔离 OCR（带原图对照预览）。 |
+| [**LitePhotos.exe**（单文件看图）](https://github.com/AliceJump/LiteWinTools/releases/latest/download/LitePhotos.exe) | ~775 KiB | 单个 EXE 即可运行。支持 15+ 种主流与专业图片格式、Direct2D 原生 SVG 矢量渲染、~125ms 阻尼缩放/旋转微动效（静止 0% CPU）、GPU 实时调色与滤镜裁剪、双图**卷帘分割线叠对（Wipe Slider）+ 按住空格原位 A/B 闪切**、一键送入 `LiteSnip` 标注/贴图、EXIF 直方图与异步隔离 OCR。 |
 | [**Lite 轻量合集 / Full 离线完整版 ZIP**](https://github.com/AliceJump/LiteWinTools/releases/latest) | ~820 KiB / ~18.8 MiB | Lite 版含双单文件零外部 DLL；Full 版额外预置 `models/ocr/`（`onnxruntime.dll` + PP-OCRv4 Mobile 模型与 SHA-256 校验），解压即可离线运行全三层 OCR。 |
 
 [发布记录](https://github.com/AliceJump/LiteWinTools/releases) · [架构设计文档](docs/ARCHITECTURE.md) · [第三方开源声明](THIRD_PARTY_NOTICES.md)
@@ -21,11 +21,11 @@
 | 工具 / 运行状态 | 二进制体积 | 冷启动耗时 | 工作集 (Working Set) | 私有内存 (Private) | 生命周期行为 |
 | --- | ---: | ---: | ---: | ---: | --- |
 | 系统 `SnippingTool.exe`（后台挂起） | — | — | ~10.5 MB | **~74.7 MB** | 关闭窗口后仍驻留后台 |
-| **`LiteSnip.exe --tray`（托盘守护）** | **909 KiB** | — | **~0.24 MB** | **~1.66 MB** | **零图形 / OCR / 网络 / COM DLL 加载**，常驻降低约 98% |
-| **`LiteSnip.exe --settings`（图形设置面板）** | 909 KiB | **~160 ms** | ~11.9 MB | **~2.13 MB** | 按需子进程，保存热通知托盘后即退归 **0 MB** |
-| **`LiteSnip.exe --edit`（标注编辑器）** | 909 KiB | **~61 ms** | ~49.2 MB | **~22.4 MB** | 关闭窗口进程即退，内存归 **0 MB** |
+| **`LiteSnip.exe --tray`（托盘守护）** | **981 KiB** | — | **~0.23 MB** | **~1.64 MB** | **零图形 / OCR / 网络 / COM DLL 加载**，常驻降低约 98% |
+| **`LiteSnip.exe --settings`（图形设置面板）** | 981 KiB | **~160 ms** | ~12.4 MB | **~2.21 MB** | 按需子进程，保存热通知托盘后即退归 **0 MB** |
+| **`LiteSnip.exe --edit`（标注编辑器）** | 981 KiB | **~58 ms** | ~45.6 MB | **~31.4 MB** | 关闭窗口进程即退，内存归 **0 MB** |
 | 系统 `Microsoft.Photos.exe`（后台挂起） | — | — | ~2.8 MB | **~117.5 MB** | UWP 挂起缓存常驻超百兆 |
-| **`LitePhotos.exe`（空看图窗口）** | **756 KiB** | **~44 ms** | ~27.5 MB | **~10.6 MB** | 无后台常驻，关闭窗口即归 **0 MB** |
+| **`LitePhotos.exe`（空看图窗口）** | **775 KiB** | **~40 ms** | ~29.8 MB | **~12.7 MB** | 无后台常驻，关闭窗口即归 **0 MB** |
 | **三层异步隔离 OCR 子进程（A / B / D）** | — | — | — | **+0.00 MB 残留** | 后台异步调度短命 `--ocr-worker`，不阻塞 UI，识别完立即退出释放 |
 
 ---
@@ -126,7 +126,7 @@ LiteSnip.exe --version | --help    # 查看版本或命令行帮助
 在托盘右键菜单点击 **「偏好设置与快捷键 / API...」**（或运行 `LiteSnip.exe --settings`，或在 OCR 浮窗点击 **「设置/API」**）即可打开按需零常驻图形化设置窗口（活跃私有内存仅 ~2.1 MB，关闭后进程即退归 0 MB，保存时通过 `WM_APP + 3` 实时通知托盘热重载）：
 - **捕获与录屏偏好**：可视化目录选择器、默认图片格式/质量、录屏帧率、开机自启、系统热键接管、即拷确认胶囊与录屏结束自动复制 MP4 开关。
 - **全局快捷键录制**：点击输入框直接按下新组合键即可完成录制，内置应用内重复检测与系统全局热键占用实时探测。
-- **OCR 与视觉大模型 API 验活**：直接填写 `ApiUrl` / `ApiModel` / `ApiKey`（支持星号掩码显隐），点击 **「发送测试图验活」** 即可异步发送双语测试卡片并实时测量端到端延迟与识别文本。
+- **OCR 与视觉大模型 API 验活**：直接填写 `ApiUrl` / `ApiModel` / `ApiKey`（支持星号掩码显隐、Windows DPAPI 本机用户态加密落盘 `dpapi:...`，并支持 `LITE_OCR_API_KEY` 环境变量不落盘），点击 **「发送测试图验活」** 即可异步发送双语测试卡片并实时测量端到端延迟与识别文本。
 
 所有配置依然 100% 兼容纯文本 `%LOCALAPPDATA%\LiteWinTools\settings.ini`（面板左下角亦保留「打开 settings.ini」快捷入口）：
 
