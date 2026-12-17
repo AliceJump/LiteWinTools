@@ -121,6 +121,7 @@ private:
 
     // Edit mode & GPU pipeline
     bool editMode_ = false;
+    bool editsSavedAsCopy_ = false;
     bool compareOriginalHold_ = false;
     EditParams editParams_;
     std::vector<UISlider> editSliders_;

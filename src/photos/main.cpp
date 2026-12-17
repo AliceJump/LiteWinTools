@@ -239,12 +239,60 @@ int RunSelfTest(const std::wstring& outDir) {
                      ImageCodec::SaveImageFile(edited, outDir + L"\\edited_warm_rot90_crop.jpg", ImageSaveFormat::Jpeg, 92);
     }
 
-    // 5. Histogram + Thumbnail + FolderScanner natural sorting
+    // 5. Histogram + Thumbnail + FolderScanner multi-sort + Malformed codec & ImagePipeline guards
     auto hist = ImageCodec::ComputeHistogram(master);
     PixelBuffer thumb;
     bool thumbOk = ImageCodec::LoadThumbnail(pPng, 120, thumb) && thumb.width == 120;
     FolderScanner scanner;
     bool scanOk = scanner.ScanFromPath(pPng) && scanner.Count() >= 10;
+    bool sortModesOk = scanOk;
+    if (scanOk) {
+        scanner.Resort(SortOrder::SizeDesc);
+        for (int i = 1; i < scanner.Count(); ++i) {
+            if (scanner.EntryAt(i - 1)->size < scanner.EntryAt(i)->size) { sortModesOk = false; break; }
+        }
+        scanner.Resort(SortOrder::TypeAsc);
+        for (int i = 1; i < scanner.Count(); ++i) {
+            if (scanner.EntryAt(i - 1)->extLower > scanner.EntryAt(i)->extLower) { sortModesOk = false; break; }
+        }
+        scanner.Resort(SortOrder::ModifiedDesc);
+        scanner.Resort(SortOrder::NameNatural);
+    }
+    bool malformedCodecOk = true;
+    {
+        auto expectReject = [](const std::vector<uint8_t>& buf, const wchar_t* vpath) {
+            DecodedImage bad;
+            return !ImageCodec::LoadImageFromMemory(buf.data(), buf.size(), vpath, bad);
+        };
+        std::vector<uint8_t> shortTga(10, 0);
+        std::vector<uint8_t> hugeTga(24, 0);
+        hugeTga[2] = 2; hugeTga[12] = 0xFF; hugeTga[13] = 0xFF; hugeTga[14] = 0xFF; hugeTga[15] = 0xFF; hugeTga[16] = 32;
+        std::vector<uint8_t> badRleTga(20, 0);
+        badRleTga[2] = 10; badRleTga[12] = 16; badRleTga[14] = 16; badRleTga[16] = 32; badRleTga[18] = 0x7F;
+        auto strBytes = [](const char* s) { return std::vector<uint8_t>(s, s + std::strlen(s)); };
+        malformedCodecOk =
+            expectReject(shortTga, L"bad.tga") &&
+            expectReject(hugeTga, L"huge.tga") &&
+            expectReject(badRleTga, L"badrle.tga") &&
+            expectReject(strBytes("P6\n10 10\n255\nabc"), L"trunc.ppm") &&
+            expectReject(strBytes("P6\n10 10\n0\n0000"), L"zero.ppm") &&
+            expectReject(strBytes("P6\n10 10\n99999\n0000"), L"maxv.ppm") &&
+            expectReject(strBytes("P6\n20000 20000\n255\n0"), L"huge.ppm") &&
+            expectReject(strBytes("P4\n64 64\n\xFF"), L"trunc.pbm") &&
+            expectReject(strBytes("NOT_A_VALID_PNG_DATA"), L"bad.png");
+    }
+    bool pipelineOrientOk = false;
+    {
+        EditParams ep{};
+        int w0 = 0, h0 = 0, w1 = 0, h1 = 0;
+        ep.rotationQuarter = 0; ImagePipeline::GetOrientedSize(1920, 1080, ep, w0, h0);
+        ep.rotationQuarter = 1; ImagePipeline::GetOrientedSize(1920, 1080, ep, w1, h1);
+        auto m = ImagePipeline::BuildOrientationMatrix(1920, 1080, ep);
+        float cx = 960.0f * m.m11 + 540.0f * m.m21 + m.dx;
+        float cy = 960.0f * m.m12 + 540.0f * m.m22 + m.dy;
+        pipelineOrientOk = (w0 == 1920 && h0 == 1080 && w1 == 1080 && h1 == 1920 &&
+                            std::fabs(cx - 540.0f) < 0.5f && std::fabs(cy - 960.0f) < 0.5f);
+    }
     // Verify compressed-byte prefetch -> LoadImageFromMemory hit path
     auto curLoaded = scanner.LoadCurrentAndPreload(8192);
     Sleep(120);
@@ -268,6 +316,9 @@ int RunSelfTest(const std::wstring& outDir) {
     rep << "histogram_ok=" << (hist.valid ? 1 : 0) << "\n";
     rep << "thumbnail_ok=" << (thumbOk ? 1 : 0) << "\n";
     rep << "folder_scan_count=" << scanner.Count() << "\n";
+    rep << "sort_modes_ok=" << (sortModesOk ? 1 : 0) << "\n";
+    rep << "malformed_codec_ok=" << (malformedCodecOk ? 1 : 0) << "\n";
+    rep << "pipeline_orient_ok=" << (pipelineOrientOk ? 1 : 0) << "\n";
     rep << "prefetch_mem_ok=" << (prefetchOk ? 1 : 0) << "\n";
     rep << "ocr_isolated_ok=" << (ocrOk ? 1 : 0) << "\n";
     rep << "ocr_text=" << WideToUtf8(ores.fullText) << "\n";
@@ -277,7 +328,8 @@ int RunSelfTest(const std::wstring& outDir) {
 
     bool allPass = d2dOk && saveOk && decPng && decJpg && decBmp && decTif && decTga && decTga0 &&
                    decPpm && decPpm16 && decPbm && decSvg && renderSvgOk && editBakeOk &&
-                   hist.valid && thumbOk && scanOk && prefetchOk && ocrOk;
+                   hist.valid && thumbOk && scanOk && sortModesOk && malformedCodecOk &&
+                   pipelineOrientOk && prefetchOk && ocrOk;
     return allPass ? 0 : 1;
 }
 

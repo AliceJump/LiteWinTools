@@ -87,6 +87,9 @@ $psMock.AddScript({
             if (-not $okAuth -or $path -eq "/v1/fail") {
                 $respJson = '{"error":{"message":"simulated upstream failure"}}'
                 $ctx.Response.StatusCode = 500
+            } elseif ($path -eq "/v1/empty") {
+                $respJson = '{"id":"mock-empty","choices":[{"message":{"role":"assistant","content":""}}]}'
+                $ctx.Response.StatusCode = 200
             } elseif ($path -eq "/v1/array") {
                 $respJson = '{"id":"mock-arr","choices":[{"message":{"role":"assistant","reasoning":{"content":"IGNORE_ME"},"content":[{"type":"text","text":"PartOne\n"},{"type":"text","text":"PartTwo"}]}}]}'
                 $ctx.Response.StatusCode = 200

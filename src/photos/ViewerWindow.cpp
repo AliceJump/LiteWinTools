@@ -172,7 +172,11 @@ void ViewerWindow::EnsureDeviceResources() {
 }
 
 bool ViewerWindow::ConfirmDiscardEdits() {
-    if (!editMode_ || !editParams_.HasAnyChanges() || verifyPending_) return true;
+    if (verifyPending_ || editsSavedAsCopy_) return true;
+    bool hasSubstantive = editParams_.HasColorChanges() || editParams_.hasCrop ||
+                          std::fabs(editParams_.straightenDeg) > 0.05f;
+    bool hasUnsaved = editMode_ ? editParams_.HasAnyChanges() : hasSubstantive;
+    if (!hasUnsaved) return true;
     int r = MessageBoxW(hwnd_, L"当前图片有未保存的调色/裁剪修改，是否放弃修改并继续？",
         L"LitePhotos 提示", MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2);
     return r == IDYES;
@@ -209,6 +213,7 @@ void ViewerWindow::LoadPath(const std::wstring& path) {
             currentImg_ = dec;
             currentFrameIdx_ = 0;
             editParams_.ResetAll();
+            editsSavedAsCopy_ = false;
             InvalidateColorChain();
             ocrActive_ = false;
             UploadCurrentFrameGpu();
@@ -224,6 +229,7 @@ void ViewerWindow::LoadPath(const std::wstring& path) {
 }
 
 void ViewerWindow::LoadFromClipboard() {
+    if (!ConfirmDiscardEdits()) return;
     PixelBuffer clip;
     if (!ClipboardUtil::GetImage(clip, hwnd_)) {
         toast_.Show(L"剪贴板中没有图像", 1800, true);
@@ -241,6 +247,7 @@ void ViewerWindow::LoadFromClipboard() {
     currentImg_ = std::move(dec);
     currentFrameIdx_ = 0;
     editParams_.ResetAll();
+    editsSavedAsCopy_ = false;
     InvalidateColorChain();
     ocrActive_ = false;
     UploadCurrentFrameGpu();
@@ -264,6 +271,7 @@ void ViewerWindow::LoadCurrentEntry() {
     ocrActive_ = false;
     ocrResult_ = OcrResult{};
     editParams_.ResetAll();
+    editsSavedAsCopy_ = false;
     currentFrameIdx_ = 0;
     animPlaying_ = true;
 
@@ -1226,12 +1234,19 @@ void ViewerWindow::SaveEdited(bool saveAsCopy, int resizeW, int resizeH) {
             Render();
             return;
         }
+        if (!verifyPending_) {
+            std::wstring warn = L"确认覆盖原文件 \"" + currentImg_->meta.fileName +
+                L"\"？\n\n覆盖保存将使用编辑后的像素原子替换原图，不会保留原文件的 EXIF 元数据与 ICC 色彩配置；如需保留原图请改用「另存副本」。";
+            int ans = MessageBoxW(hwnd_, warn.c_str(), L"LitePhotos 覆盖保存确认",
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
+            if (ans != IDYES) return;
+        }
     } else {
         std::wstring buf(4096, L'\0');
         std::wstring stem = currentImg_->meta.fileName;
         auto dot = stem.find_last_of(L'.');
         if (dot != std::wstring::npos) stem = stem.substr(0, dot);
-        std::wstring defName = stem + L"_edited.png";
+        std::wstring defName = stem + L"_edited";
         wcsncpy_s(buf.data(), buf.size(), defName.c_str(), _TRUNCATE);
 
         bool hasWebp = ImageCodec::IsWebpEncodeSupported();
@@ -1243,7 +1258,7 @@ void ViewerWindow::SaveEdited(bool saveAsCopy, int resizeW, int resizeH) {
             : L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
         ofn.lpstrFile = buf.data();
         ofn.nMaxFile = static_cast<DWORD>(buf.size());
-        ofn.lpstrDefExt = nullptr;
+        ofn.lpstrDefExt = L"";
         ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
         if (!GetSaveFileNameW(&ofn)) return;
         static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp", L"tiff" };
@@ -1259,6 +1274,8 @@ void ViewerWindow::SaveEdited(bool saveAsCopy, int resizeW, int resizeH) {
             scanner_.ClearCache();
             filmstrip_.InvalidatePath(dstPath);
             LoadCurrentEntry();
+        } else {
+            editsSavedAsCopy_ = true;
         }
     } else {
         toast_.Show(L"保存失败", 2200, true);
@@ -1434,6 +1451,7 @@ void ViewerWindow::RunOcr(bool forceReRun) {
 void ViewerWindow::ApplyCropAspect(float aspect) {
     if (!currentImg_ || !currentImg_->Valid()) return;
     editParams_.hasCrop = true;
+    editsSavedAsCopy_ = false;
     if (aspect <= 0.0f) {
         editParams_.cropNorm = { 0.08f, 0.08f, 0.92f, 0.92f };
     } else {
@@ -1522,6 +1540,7 @@ void ViewerWindow::LaunchSiblingLiteSnip(bool pinMode) {
 void ViewerWindow::HandleCommand(int cmd) {
     if (cmd >= VC_PRESET_BASE && cmd < VC_PRESET_BASE + 7) {
         editParams_.preset = static_cast<PhotoFilterPreset>(cmd - VC_PRESET_BASE);
+        editsSavedAsCopy_ = false;
         InvalidateColorChain();
         LayoutUI();
         Render();
@@ -1536,6 +1555,7 @@ void ViewerWindow::HandleCommand(int cmd) {
     case VC_ZOOM_100: ZoomToActual(true); LayoutUI(); return;
     case VC_ROT_L:
         editParams_.rotationQuarter = (editParams_.rotationQuarter + 3) % 4;
+        editsSavedAsCopy_ = false;
         ocrActive_ = false;
         if (!verifyPending_) rotAnimDeg_ = Clamp(rotAnimDeg_ + 90.0f, -180.0f, 180.0f);
         if (fitMode_) FitToWindow(true);
@@ -1544,6 +1564,7 @@ void ViewerWindow::HandleCommand(int cmd) {
         return;
     case VC_ROT_R:
         editParams_.rotationQuarter = (editParams_.rotationQuarter + 1) % 4;
+        editsSavedAsCopy_ = false;
         ocrActive_ = false;
         if (!verifyPending_) rotAnimDeg_ = Clamp(rotAnimDeg_ - 90.0f, -180.0f, 180.0f);
         if (fitMode_) FitToWindow(true);
@@ -1552,8 +1573,8 @@ void ViewerWindow::HandleCommand(int cmd) {
         return;
     case VC_SNIP_ANNOTATE: LaunchSiblingLiteSnip(false); return;
     case VC_SNIP_PIN:      LaunchSiblingLiteSnip(true);  return;
-    case VC_FLIP_H: editParams_.flipH = !editParams_.flipH; ocrActive_ = false; LayoutUI(); Render(); return;
-    case VC_FLIP_V: editParams_.flipV = !editParams_.flipV; ocrActive_ = false; LayoutUI(); Render(); return;
+    case VC_FLIP_H: editParams_.flipH = !editParams_.flipH; editsSavedAsCopy_ = false; ocrActive_ = false; LayoutUI(); Render(); return;
+    case VC_FLIP_V: editParams_.flipV = !editParams_.flipV; editsSavedAsCopy_ = false; ocrActive_ = false; LayoutUI(); Render(); return;
     case VC_EDIT_TOGGLE:
         editMode_ = !editMode_;
         if (editMode_) { showInfoPanel_ = false; compareMode_ = false; }
@@ -1640,8 +1661,8 @@ void ViewerWindow::HandleCommand(int cmd) {
     case VC_CROP_4_3: ApplyCropAspect(4.0f / 3.0f); return;
     case VC_CROP_3_2: ApplyCropAspect(1.5f); return;
     case VC_CROP_16_9: ApplyCropAspect(16.0f / 9.0f); return;
-    case VC_CROP_CLEAR: editParams_.hasCrop = false; LayoutUI(); Render(); return;
-    case VC_EDIT_RESET: editParams_.ResetAll(); InvalidateColorChain(); LayoutUI(); if (fitMode_) FitToWindow(); Render(); return;
+    case VC_CROP_CLEAR: editParams_.hasCrop = false; editsSavedAsCopy_ = false; LayoutUI(); Render(); return;
+    case VC_EDIT_RESET: editParams_.ResetAll(); editsSavedAsCopy_ = false; InvalidateColorChain(); LayoutUI(); if (fitMode_) FitToWindow(); Render(); return;
     case VC_EDIT_SAVE_OVERWRITE: SaveEdited(false); return;
     case VC_EDIT_SAVE_COPY: SaveEdited(true); return;
     case VC_EDIT_RESIZE_HALF:
@@ -1960,6 +1981,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             case SL_VIGNETTE:    editParams_.vignette = sl.value; break;
             case SL_STRAIGHTEN:  editParams_.straightenDeg = sl.value; break;
             }
+            editsSavedAsCopy_ = false;
             InvalidateColorChain();
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
@@ -1987,6 +2009,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                 cn.bottom = cn.top + ch;
             }
             editParams_.cropNorm = cn;
+            editsSavedAsCopy_ = false;
             InvalidateRect(hwnd_, nullptr, FALSE);
             return 0;
         }
@@ -2279,6 +2302,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
                     case SL_VIGNETTE: editParams_.vignette = 0; break;
                     case SL_STRAIGHTEN: editParams_.straightenDeg = 0; break;
                     }
+                    editsSavedAsCopy_ = false;
                     InvalidateColorChain();
                     Render();
                     return 0;
@@ -2334,7 +2358,7 @@ LRESULT ViewerWindow::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
             if (fullscreen_) { ToggleFullscreen(); return 0; }
             if (ocrActive_) { ocrActive_ = false; LayoutUI(); Render(); return 0; }
             if (editMode_) { HandleCommand(VC_EDIT_TOGGLE); return 0; }
-            DestroyWindow(hwnd_);
+            PostMessageW(hwnd_, WM_CLOSE, 0, 0);
             return 0;
         }
         if (wp == VK_LEFT || wp == VK_PRIOR) { Navigate(-1); return 0; }
