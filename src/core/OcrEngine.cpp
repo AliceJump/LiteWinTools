@@ -344,15 +344,17 @@ OcrResult OcrEngine::RecognizeInProcess(const PixelBuffer& img, const OcrOptions
     } else {
         // Auto (DBA fallback): D (Vision API) -> B (Offline PP-OCRv4) -> A (Windows Native)
         std::wstring fallbackNote;
+        bool tierDSucceeded = false;
         if (!opts.apiUrl.empty()) {
             OcrResult resD = OcrVisionApi::Recognize(img, opts);
-            if (resD.success && !resD.fullText.empty()) {
+            if (resD.success) {
                 res = std::move(resD);
-            } else if (!resD.success && !resD.errorMessage.empty()) {
+                tierDSucceeded = true;
+            } else if (!resD.errorMessage.empty()) {
                 fallbackNote = L"视觉API异常已自动回退: " + resD.errorMessage;
             }
         }
-        if ((!res.success || res.fullText.empty()) && OcrOnnx::IsAvailable(opts.modelDir)) {
+        if (!tierDSucceeded && (!res.success || res.fullText.empty()) && OcrOnnx::IsAvailable(opts.modelDir)) {
             OcrResult resB = OcrOnnx::Recognize(img, opts.modelDir);
             if (resB.success && !resB.fullText.empty()) {
                 res = std::move(resB);
@@ -360,7 +362,7 @@ OcrResult OcrEngine::RecognizeInProcess(const PixelBuffer& img, const OcrOptions
                 fallbackNote = L"离线PP-OCRv4回退系统快识: " + resB.errorMessage;
             }
         }
-        if (!res.success || res.fullText.empty()) {
+        if (!tierDSucceeded && (!res.success || res.fullText.empty())) {
             res = RecognizeWinRtTierA(img, opts.preferredLang, opts.cleanCjkSpaces);
         }
         if (!fallbackNote.empty() && res.fallbackNote.empty()) {

@@ -45,20 +45,6 @@ bool IsSystemDarkMode() noexcept {
     return g_cachedDarkMode;
 }
 
-ColorF GetSystemAccentColor() noexcept {
-    DWORD color = 0;
-    BOOL opaque = FALSE;
-    if (SUCCEEDED(DwmGetColorizationColor(&color, &opaque))) {
-        uint8_t r = static_cast<uint8_t>((color >> 16) & 0xFF);
-        uint8_t g = static_cast<uint8_t>((color >> 8) & 0xFF);
-        uint8_t b = static_cast<uint8_t>(color & 0xFF);
-        if (r + g + b > 30) {
-            return ColorF::FromRGBA(r, g, b, 255);
-        }
-    }
-    return ColorF::FromHex(0x4CC2FF, 1.0f);
-}
-
 ThemePalette GetThemePalette(bool dark) noexcept {
     static const ThemePalette kDarkPalette = []() {
         ThemePalette p{};
@@ -164,6 +150,21 @@ float GetWindowDpiScale(HWND hwnd) noexcept {
         dpi = GetDpiForSystem();
     }
     return dpi > 0 ? (static_cast<float>(dpi) / 96.0f) : 1.0f;
+}
+
+float GetMonitorDpiScale(HMONITOR mon) noexcept {
+    if (mon) {
+        static HMODULE s_shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (s_shcore) {
+            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
+            static auto s_fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(s_shcore, "GetDpiForMonitor"));
+            UINT dx = 96, dy = 96;
+            if (s_fn && SUCCEEDED(s_fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) {
+                return static_cast<float>(dx) / 96.0f;
+            }
+        }
+    }
+    return GetWindowDpiScale(nullptr);
 }
 
 int DipToPx(float dip, float dpiScale) noexcept {

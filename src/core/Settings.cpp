@@ -20,6 +20,64 @@ void WriteStr(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, c
 void WriteInt(const std::wstring& ini, const wchar_t* sec, const wchar_t* key, int val) {
     WritePrivateProfileStringW(sec, key, std::to_wstring(val).c_str(), ini.c_str());
 }
+
+struct CryptBlob {
+    DWORD cbData = 0;
+    BYTE* pbData = nullptr;
+};
+
+constexpr DWORD kCryptProtectUiForbidden = 0x1;
+
+std::wstring EncodeBase64Wide(const uint8_t* data, size_t len) {
+    static constexpr wchar_t kTbl[] = L"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::wstring out;
+    out.reserve(((len + 2) / 3) * 4);
+    for (size_t i = 0; i < len; i += 3) {
+        uint32_t b0 = data[i];
+        uint32_t b1 = (i + 1 < len) ? data[i + 1] : 0;
+        uint32_t b2 = (i + 2 < len) ? data[i + 2] : 0;
+        uint32_t triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push_back(kTbl[(triple >> 18) & 0x3F]);
+        out.push_back(kTbl[(triple >> 12) & 0x3F]);
+        out.push_back((i + 1 < len) ? kTbl[(triple >> 6) & 0x3F] : L'=');
+        out.push_back((i + 2 < len) ? kTbl[triple & 0x3F] : L'=');
+    }
+    return out;
+}
+
+bool DecodeBase64Wide(std::wstring_view b64, std::vector<uint8_t>& out) {
+    out.clear();
+    if (b64.empty() || (b64.size() % 4) != 0) return false;
+    auto valOf = [](wchar_t ch) -> int {
+        if (ch >= L'A' && ch <= L'Z') return ch - L'A';
+        if (ch >= L'a' && ch <= L'z') return ch - L'a' + 26;
+        if (ch >= L'0' && ch <= L'9') return ch - L'0' + 52;
+        if (ch == L'+') return 62;
+        if (ch == L'/') return 63;
+        return -1;
+    };
+    out.reserve((b64.size() / 4) * 3);
+    for (size_t i = 0; i < b64.size(); i += 4) {
+        int c0 = valOf(b64[i]);
+        int c1 = valOf(b64[i + 1]);
+        bool p2 = (b64[i + 2] == L'=');
+        bool p3 = (b64[i + 3] == L'=');
+        int c2 = p2 ? 0 : valOf(b64[i + 2]);
+        int c3 = p3 ? 0 : valOf(b64[i + 3]);
+        if (c0 < 0 || c1 < 0 || (!p2 && c2 < 0) || (!p3 && c3 < 0) || (p2 && !p3)) return false;
+        uint32_t triple = (static_cast<uint32_t>(c0) << 18) | (static_cast<uint32_t>(c1) << 12) |
+                          (static_cast<uint32_t>(c2) << 6) | static_cast<uint32_t>(c3);
+        out.push_back(static_cast<uint8_t>((triple >> 16) & 0xFF));
+        if (!p2) out.push_back(static_cast<uint8_t>((triple >> 8) & 0xFF));
+        if (!p3) out.push_back(static_cast<uint8_t>(triple & 0xFF));
+    }
+    return true;
+}
+
+HMODULE GetCrypt32Module() noexcept {
+    static HMODULE s_crypt32 = LoadLibraryExW(L"crypt32.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return s_crypt32;
+}
 } // namespace
 
 std::wstring SettingsStore::GetIniPath() {
@@ -130,9 +188,13 @@ OcrConfig SettingsStore::LoadOcr() {
     c.cleanCjkSpaces = ReadInt(ini, L"Ocr", L"CleanCjkSpaces", 1) != 0;
     c.modelDir = ReadStr(ini, L"Ocr", L"ModelDir", L"");
     c.apiUrl = ReadStr(ini, L"Ocr", L"ApiUrl", L"");
-    c.apiKey = ReadStr(ini, L"Ocr", L"ApiKey", L"");
-    if (c.apiKey.empty()) {
+    std::wstring rawKey = ReadStr(ini, L"Ocr", L"ApiKey", L"");
+    if (!rawKey.empty()) {
+        c.apiKey = UnprotectSecretFromIni(rawKey);
+        c.apiKeyFromEnv = false;
+    } else {
         c.apiKey = GetEnvVarWide(L"LITE_OCR_API_KEY");
+        c.apiKeyFromEnv = !c.apiKey.empty();
     }
     c.apiModel = ReadStr(ini, L"Ocr", L"ApiModel", L"gpt-4o-mini");
     if (c.apiModel.empty()) c.apiModel = L"gpt-4o-mini";
@@ -149,10 +211,64 @@ void SettingsStore::SaveOcr(const OcrConfig& c) {
     WriteInt(ini, L"Ocr", L"CleanCjkSpaces", c.cleanCjkSpaces ? 1 : 0);
     WriteStr(ini, L"Ocr", L"ModelDir", c.modelDir);
     WriteStr(ini, L"Ocr", L"ApiUrl", c.apiUrl);
-    WriteStr(ini, L"Ocr", L"ApiKey", c.apiKey);
+    if (c.apiKeyFromEnv || c.apiKey.empty()) {
+        WriteStr(ini, L"Ocr", L"ApiKey", L"");
+    } else {
+        WriteStr(ini, L"Ocr", L"ApiKey", ProtectSecretForIni(c.apiKey));
+    }
     WriteStr(ini, L"Ocr", L"ApiModel", c.apiModel);
     WriteStr(ini, L"Ocr", L"ApiPrompt", c.apiPrompt);
     WriteInt(ini, L"Ocr", L"ApiTimeoutMs", c.apiTimeoutMs);
+}
+
+std::wstring SettingsStore::ProtectSecretForIni(std::wstring_view plain) {
+    if (plain.empty()) return {};
+    if (plain.size() > 6 && plain.substr(0, 6) == L"dpapi:") {
+        return std::wstring(plain);
+    }
+    HMODULE mod = GetCrypt32Module();
+    if (!mod) return std::wstring(plain);
+    using CryptProtectDataFn = BOOL(WINAPI*)(CryptBlob*, LPCWSTR, CryptBlob*, PVOID, PVOID, DWORD, CryptBlob*);
+    auto fn = reinterpret_cast<CryptProtectDataFn>(GetProcAddress(mod, "CryptProtectData"));
+    if (!fn) return std::wstring(plain);
+
+    std::string utf8 = WideToUtf8(plain);
+    if (utf8.empty()) return {};
+    CryptBlob inBlob{ static_cast<DWORD>(utf8.size()), reinterpret_cast<BYTE*>(utf8.data()) };
+    CryptBlob outBlob{};
+    if (!fn(&inBlob, L"LiteWinTools.OcrApiKey", nullptr, nullptr, nullptr, kCryptProtectUiForbidden, &outBlob) ||
+        !outBlob.pbData || outBlob.cbData == 0) {
+        return std::wstring(plain);
+    }
+    std::wstring encoded = L"dpapi:" + EncodeBase64Wide(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return encoded;
+}
+
+std::wstring SettingsStore::UnprotectSecretFromIni(std::wstring_view stored) {
+    if (stored.empty()) return {};
+    if (stored.size() <= 6 || stored.substr(0, 6) != L"dpapi:") {
+        return std::wstring(stored); // backward-compatible plaintext INI entry
+    }
+    std::vector<uint8_t> cipher;
+    if (!DecodeBase64Wide(stored.substr(6), cipher) || cipher.empty()) {
+        return {};
+    }
+    HMODULE mod = GetCrypt32Module();
+    if (!mod) return {};
+    using CryptUnprotectDataFn = BOOL(WINAPI*)(CryptBlob*, LPWSTR*, CryptBlob*, PVOID, PVOID, DWORD, CryptBlob*);
+    auto fn = reinterpret_cast<CryptUnprotectDataFn>(GetProcAddress(mod, "CryptUnprotectData"));
+    if (!fn) return {};
+
+    CryptBlob inBlob{ static_cast<DWORD>(cipher.size()), cipher.data() };
+    CryptBlob outBlob{};
+    if (!fn(&inBlob, nullptr, nullptr, nullptr, nullptr, kCryptProtectUiForbidden, &outBlob) || !outBlob.pbData) {
+        return {};
+    }
+    std::string utf8(reinterpret_cast<const char*>(outBlob.pbData), outBlob.cbData);
+    SecureZeroMemory(outBlob.pbData, outBlob.cbData);
+    LocalFree(outBlob.pbData);
+    return Utf8ToWide(utf8);
 }
 
 void SettingsStore::EnsureOcrIniTemplate() {

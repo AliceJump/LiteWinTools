@@ -26,13 +26,13 @@ struct ThemePalette {
 
 bool IsSystemDarkMode() noexcept;
 void RefreshThemeCache() noexcept;
-ColorF GetSystemAccentColor() noexcept;
 ThemePalette GetThemePalette(bool dark) noexcept;
 
 void EnableDarkModeForAppMenus(bool allowDark) noexcept;
 void ApplyDarkControlTheme(HWND ctrl, bool dark) noexcept;
 void ApplyWin11WindowStyle(HWND hwnd, bool dark, bool micaBackdrop = false, bool roundedCorners = true) noexcept;
 float GetWindowDpiScale(HWND hwnd) noexcept;
+float GetMonitorDpiScale(HMONITOR mon) noexcept;
 int DipToPx(float dip, float dpiScale) noexcept;
 float PxToDip(int px, float dpiScale) noexcept;
 

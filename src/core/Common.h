@@ -167,7 +167,8 @@ struct PixelBuffer {
     std::vector<uint8_t> pixels; // BGRA byte order
 
     bool Valid() const noexcept {
-        if (width <= 0 || height <= 0 || stride < width * 4) return false;
+        if (width <= 0 || height <= 0 || stride <= 0 ||
+            static_cast<uint64_t>(stride) < static_cast<uint64_t>(width) * 4ULL) return false;
         uint64_t need = static_cast<uint64_t>(height) * static_cast<uint64_t>(stride);
         return need > 0 && pixels.size() >= static_cast<size_t>(need);
     }

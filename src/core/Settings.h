@@ -19,6 +19,7 @@ struct OcrConfig {
     std::wstring modelDir; // empty => auto-resolve <exeDir>\models\ocr
     std::wstring apiUrl;   // OpenAI-compatible /v1/chat/completions endpoint
     std::wstring apiKey;
+    bool apiKeyFromEnv = false; // true when apiKey came from LITE_OCR_API_KEY env var (do not persist plaintext to INI)
     std::wstring apiModel = L"gpt-4o-mini";
     std::wstring apiPrompt = L"请准确提取图片中的所有文字，保持原有换行、标点和代码缩进格式。仅输出识别出的纯文本，不要添加额外解释或Markdown代码块标记。";
     int apiTimeoutMs = 30000;
@@ -78,6 +79,8 @@ public:
     static OcrConfig LoadOcr();
     static void SaveOcr(const OcrConfig& c);
     static void EnsureOcrIniTemplate();
+    static std::wstring ProtectSecretForIni(std::wstring_view plain);
+    static std::wstring UnprotectSecretFromIni(std::wstring_view stored);
     static bool IsSnipAutoRunEnabled();
     static void SetSnipAutoRunEnabled(bool enable);
 };
