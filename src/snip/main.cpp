@@ -167,9 +167,32 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     bool tierDOk = mockApiUrl.empty(); // skipped if no mock url passed
     bool tierDArrayOk = mockApiUrl.empty();
     bool autoPickDOk = mockApiUrl.empty();
+    bool autoEmptyDOk = mockApiUrl.empty();
     bool autoFallbackBOk = false;
     bool autoFallbackAOk = false;
     bool cjkMultiSpaceOk = (OcrEngine::CleanCjkSpaces(L"轻  量  截   图 English  Word 测  试") == L"轻量截图 English  Word 测试");
+    bool dpapiSecretOk = false;
+    {
+        std::wstring enc = SettingsStore::ProtectSecretForIni(L"sk-test-secret-2026");
+        std::wstring dec = SettingsStore::UnprotectSecretFromIni(enc);
+        std::wstring plainCompat = SettingsStore::UnprotectSecretFromIni(L"sk-legacy-plain");
+        dpapiSecretOk = (enc.rfind(L"dpapi:", 0) == 0) &&
+                        (enc.find(L"sk-test-secret") == std::wstring::npos) &&
+                        (dec == L"sk-test-secret-2026") &&
+                        (plainCompat == L"sk-legacy-plain");
+    }
+    bool boundsGuardOk = false;
+    {
+        PixelBuffer bad1{};
+        bad1.width = 60000; bad1.height = 60000; bad1.stride = 240000; bad1.pixels.resize(16);
+        PixelBuffer bad2{};
+        bad2.width = 0x40000000; bad2.height = 1; bad2.stride = 16; bad2.pixels.resize(64);
+        PixelBuffer bad3{};
+        bad3.width = 10; bad3.height = 10; bad3.stride = -40; bad3.pixels.resize(400);
+        bool extOk = (EnsureFileExtension(L"C:\\dir.v1\\shot", L"jpg") == L"C:\\dir.v1\\shot.jpg") &&
+                     (EnsureFileExtension(L"C:\\dir\\shot.png", L"jpg") == L"C:\\dir\\shot.png");
+        boundsGuardOk = !bad1.Valid() && !bad2.Valid() && !bad3.Valid() && extOk;
+    }
     bool annoUndoOk = false;
     {
         AnnotationStore st;
@@ -286,6 +309,22 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
             OcrResult resAutoD = OcrEngine::RecognizeIsolated(ocrCard, optsAutoD);
             autoPickDOk = resAutoD.success && resAutoD.tierUsed == OcrTier::TierD_VisionApi && !resAutoD.fullText.empty();
 
+            // Auto (D -> B -> A): When Vision API explicitly succeeds with empty text (/v1/empty), do NOT needlessly fall through to B/A
+            std::wstring emptyUrl = mockApiUrl;
+            size_t emptyPos = emptyUrl.rfind(L"/v1/");
+            if (emptyPos != std::wstring::npos) {
+                emptyUrl = emptyUrl.substr(0, emptyPos) + L"/v1/empty";
+                OcrOptions optsAutoEmpty = optsD;
+                optsAutoEmpty.tier = OcrTier::Auto;
+                optsAutoEmpty.apiUrl = emptyUrl;
+                OcrResult resAutoEmpty = OcrEngine::RecognizeIsolated(ocrCard, optsAutoEmpty);
+                autoEmptyDOk = resAutoEmpty.success &&
+                               resAutoEmpty.tierUsed == OcrTier::TierD_VisionApi &&
+                               resAutoEmpty.fullText.empty();
+            } else {
+                autoEmptyDOk = true;
+            }
+
             // Auto (D -> B -> A): Fallback to B when Vision API fails (HTTP 500 on /v1/fail)
             std::wstring failUrl = mockApiUrl;
             size_t pathPos = failUrl.rfind(L"/v1/");
@@ -401,9 +440,12 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     rep << "tierD_array_json_ok=" << (tierDArrayOk ? 1 : 0) << "\n";
     rep << "tierD_text=" << tierDTextUtf8 << "\n";
     rep << "auto_dba_pick_d_ok=" << (autoPickDOk ? 1 : 0) << "\n";
+    rep << "auto_dba_empty_d_ok=" << (autoEmptyDOk ? 1 : 0) << "\n";
     rep << "auto_dba_fallback_b_ok=" << (autoFallbackBOk ? 1 : 0) << "\n";
     rep << "auto_dba_fallback_a_ok=" << (autoFallbackAOk ? 1 : 0) << "\n";
     rep << "cjk_multispace_ok=" << (cjkMultiSpaceOk ? 1 : 0) << "\n";
+    rep << "dpapi_secret_ok=" << (dpapiSecretOk ? 1 : 0) << "\n";
+    rep << "bounds_guard_ok=" << (boundsGuardOk ? 1 : 0) << "\n";
     rep << "anno_undo_ok=" << (annoUndoOk ? 1 : 0) << "\n";
     rep << "mosaic_brush_ok=" << (mosaicBrushHitOk ? 1 : 0) << "\n";
     rep << "cf_hdrop_mp4_ok=" << (mp4DropCopyOk ? 1 : 0) << "\n";
@@ -417,8 +459,9 @@ int RunSelfTest(const std::wstring& outDir, const std::wstring& mockApiUrl) {
     rep.close();
 
     return (d2dOk && bakeOk && savePngOk && lassoOk && tierAOk && tierACjkCleanOk && tierBOk && tierDOk &&
-            tierDArrayOk && autoPickDOk && autoFallbackBOk && autoFallbackAOk &&
-            cjkMultiSpaceOk && annoUndoOk && mosaicBrushHitOk && mp4DropCopyOk && recOk && mp4HasFtyp) ? 0 : 1;
+            tierDArrayOk && autoPickDOk && autoEmptyDOk && autoFallbackBOk && autoFallbackAOk &&
+            cjkMultiSpaceOk && dpapiSecretOk && boundsGuardOk && annoUndoOk && mosaicBrushHitOk &&
+            mp4DropCopyOk && recOk && mp4HasFtyp) ? 0 : 1;
 }
 
 int RunInteractiveSession(HINSTANCE hInst, const std::vector<std::wstring>& args) {

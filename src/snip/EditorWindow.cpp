@@ -531,7 +531,7 @@ void EditorWindow::SaveAsDialog() {
     PixelBuffer finalImg;
     if (!BakeFinalImage(finalImg)) return;
     std::wstring fileBuf(4096, L'\0');
-    auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
+    auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename();
     wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
 
     auto s = SettingsStore::LoadSnip();
@@ -545,7 +545,7 @@ void EditorWindow::SaveAsDialog() {
     ofn.lpstrFile = fileBuf.data();
     ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
     ofn.lpstrInitialDir = s.saveDir.c_str();
-    ofn.lpstrDefExt = nullptr;
+    ofn.lpstrDefExt = L"";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn)) {
         static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp", L"tiff" };

@@ -345,24 +345,29 @@ void PinWindow::RunOcrAndCopy() {
 
 void PinWindow::SaveImageDialog() {
     std::wstring fileBuf(4096, L'\0');
-    auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
+    auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename();
     wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
 
-    auto initDir = SettingsStore::LoadSnip().saveDir;
+    auto s = SettingsStore::LoadSnip();
+    bool hasWebp = ImageCodec::IsWebpEncodeSupported();
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd_;
-    ofn.lpstrFilter = L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
+    ofn.lpstrFilter = hasWebp
+        ? L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0WebP 图像 (*.webp)\0*.webp\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0"
+        : L"PNG 图像 (*.png)\0*.png\0JPEG 图像 (*.jpg)\0*.jpg\0BMP 图像 (*.bmp)\0*.bmp\0TIFF 图像 (*.tiff)\0*.tiff\0";
     ofn.lpstrFile = fileBuf.data();
     ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
-    ofn.lpstrInitialDir = initDir.c_str();
-    ofn.lpstrDefExt = nullptr;
+    ofn.lpstrInitialDir = s.saveDir.c_str();
+    ofn.lpstrDefExt = L"";
     ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
     if (GetSaveFileNameW(&ofn)) {
-        static const wchar_t* kExts[] = { L"png", L"jpg", L"bmp", L"tiff" };
-        size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= 4) ? (ofn.nFilterIndex - 1) : 0;
-        std::wstring dst = EnsureFileExtension(fileBuf.c_str(), kExts[fi]);
-        if (ImageCodec::SaveImageFile(pixels_, dst)) {
+        static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp", L"tiff" };
+        static const wchar_t* kExtsNoWebp[] = { L"png", L"jpg", L"bmp", L"tiff" };
+        size_t maxF = hasWebp ? 5 : 4;
+        size_t fi = (ofn.nFilterIndex >= 1 && ofn.nFilterIndex <= maxF) ? (ofn.nFilterIndex - 1) : 0;
+        std::wstring dst = EnsureFileExtension(fileBuf.c_str(), hasWebp ? kExtsWebp[fi] : kExtsNoWebp[fi]);
+        if (ImageCodec::SaveImageFile(pixels_, dst, ImageSaveFormat::Auto, s.jpegQuality)) {
             toast_.Show(L"已保存贴图");
         } else {
             toast_.Show(L"保存失败", 2200, true);

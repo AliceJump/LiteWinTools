@@ -1,13 +1,101 @@
 #include "snip/ScreenCapture.h"
 #include <d3d11.h>
-#include <dxgi1_2.h>
+#include <dxgi1_5.h>
 #include <dwmapi.h>
+#include <cmath>
+#include <unordered_map>
 
 namespace lite {
 
 namespace {
 
-bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
+// Query active monitors with Windows HDR (Advanced Color) enabled, returning DeviceName -> SDR white linear multiplier
+std::unordered_map<std::wstring, float> QueryHdrMonitors() {
+    std::unordered_map<std::wstring, float> hdrMap;
+    UINT32 pathCount = 0, modeCount = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &pathCount, &modeCount) != ERROR_SUCCESS || pathCount == 0) {
+        return hdrMap;
+    }
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(pathCount);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(modeCount);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &pathCount, paths.data(), &modeCount, modes.data(), nullptr) != ERROR_SUCCESS) {
+        return hdrMap;
+    }
+    paths.resize(pathCount);
+
+    for (const auto& p : paths) {
+        DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO adv{};
+        adv.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO;
+        adv.header.size = sizeof(adv);
+        adv.header.adapterId = p.targetInfo.adapterId;
+        adv.header.id = p.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&adv.header) != ERROR_SUCCESS || !adv.advancedColorEnabled) {
+            continue;
+        }
+
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME srcName{};
+        srcName.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        srcName.header.size = sizeof(srcName);
+        srcName.header.adapterId = p.sourceInfo.adapterId;
+        srcName.header.id = p.sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&srcName.header) != ERROR_SUCCESS || srcName.viewGdiDeviceName[0] == L'\0') {
+            continue;
+        }
+
+        float sdrWhiteMult = 1.0f;
+        DISPLAYCONFIG_SDR_WHITE_LEVEL sdr{};
+        sdr.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL;
+        sdr.header.size = sizeof(sdr);
+        sdr.header.adapterId = p.targetInfo.adapterId;
+        sdr.header.id = p.targetInfo.id;
+        if (DisplayConfigGetDeviceInfo(&sdr.header) == ERROR_SUCCESS && sdr.SDRWhiteLevel >= 1000) {
+            sdrWhiteMult = static_cast<float>(sdr.SDRWhiteLevel) / 1000.0f;
+        }
+        hdrMap[srcName.viewGdiDeviceName] = sdrWhiteMult;
+    }
+    return hdrMap;
+}
+
+float HalfToFloat(uint16_t h) noexcept {
+    uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
+    uint32_t exp  = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            exp = 127 - 14;
+            while ((mant & 0x400u) == 0) {
+                mant <<= 1;
+                --exp;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (exp << 23) | (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + (127 - 15)) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+uint8_t LinearScRgbToSrgbByte(float lin, float invSdrWhiteMult) noexcept {
+    float v = lin * invSdrWhiteMult;
+    if (!(v > 0.0f)) return 0;
+    if (v >= 1.0f) return 255;
+    float srgb = (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+    return static_cast<uint8_t>(Clamp(static_cast<int>(std::lround(srgb * 255.0f)), 0, 255));
+}
+
+bool CaptureViaDxgiOverlay(
+    PixelBuffer& canvas,
+    const RECT& vBounds,
+    const std::unordered_map<std::wstring, float>& hdrMap,
+    bool hdrOnly) {
     ComPtr<IDXGIFactory1> factory;
     if (FAILED(CreateDXGIFactory1(__uuidof(IDXGIFactory1), factory.PutVoid()))) return false;
 
@@ -16,15 +104,17 @@ bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
         ComPtr<IDXGIAdapter1> adapter;
         if (factory->EnumAdapters1(ai, adapter.ReleaseAndGetAddressOf()) == DXGI_ERROR_NOT_FOUND) break;
 
-        // Check if adapter has any attached desktop outputs before creating D3D11 device
+        // Check if adapter has any attached target outputs before creating D3D11 device
         bool hasOutput = false;
         for (UINT oi = 0;; ++oi) {
             ComPtr<IDXGIOutput> out;
             if (adapter->EnumOutputs(oi, out.ReleaseAndGetAddressOf()) == DXGI_ERROR_NOT_FOUND) break;
             DXGI_OUTPUT_DESC od{};
             if (SUCCEEDED(out->GetDesc(&od)) && od.AttachedToDesktop) {
-                hasOutput = true;
-                break;
+                if (!hdrOnly || hdrMap.find(od.DeviceName) != hdrMap.end()) {
+                    hasOutput = true;
+                    break;
+                }
             }
         }
         if (!hasOutput) continue;
@@ -43,11 +133,28 @@ bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
             DXGI_OUTPUT_DESC od{};
             if (FAILED(out->GetDesc(&od)) || !od.AttachedToDesktop) continue;
 
-            ComPtr<IDXGIOutput1> out1;
-            if (FAILED(out.As(out1))) continue;
+            auto hdrIt = hdrMap.find(od.DeviceName);
+            bool isHdrOut = (hdrIt != hdrMap.end());
+            if (hdrOnly && !isHdrOut) continue;
+            float sdrWhiteMult = isHdrOut ? std::max(1.0f, hdrIt->second) : 1.0f;
 
             ComPtr<IDXGIOutputDuplication> dup;
-            if (FAILED(out1->DuplicateOutput(dev.Get(), dup.ReleaseAndGetAddressOf())) || !dup) continue;
+            if (isHdrOut) {
+                ComPtr<IDXGIOutput5> out5;
+                if (SUCCEEDED(out.As(out5)) && out5) {
+                    static constexpr DXGI_FORMAT kHdrFormats[3] = {
+                        DXGI_FORMAT_R16G16B16A16_FLOAT,
+                        DXGI_FORMAT_R10G10B10A2_UNORM,
+                        DXGI_FORMAT_B8G8R8A8_UNORM
+                    };
+                    out5->DuplicateOutput1(dev.Get(), 0, 3, kHdrFormats, dup.ReleaseAndGetAddressOf());
+                }
+            }
+            if (!dup) {
+                ComPtr<IDXGIOutput1> out1;
+                if (FAILED(out.As(out1))) continue;
+                if (FAILED(out1->DuplicateOutput(dev.Get(), dup.ReleaseAndGetAddressOf())) || !dup) continue;
+            }
 
             ComPtr<IDXGIResource> res;
             DXGI_OUTDUPL_FRAME_INFO info{};
@@ -69,7 +176,12 @@ bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
                 if (SUCCEEDED(res.As(tex))) {
                     D3D11_TEXTURE2D_DESC td{};
                     tex->GetDesc(&td);
-                    if (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM || td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB) {
+                    bool supportedFmt =
+                        (td.Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                         td.Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                         td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+                         td.Format == DXGI_FORMAT_R10G10B10A2_UNORM);
+                    if (supportedFmt) {
                         D3D11_TEXTURE2D_DESC sd = td;
                         sd.Usage = D3D11_USAGE_STAGING;
                         sd.BindFlags = 0;
@@ -84,6 +196,8 @@ bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
                                 int dstOffY = od.DesktopCoordinates.top - vBounds.top;
                                 int w = static_cast<int>(td.Width);
                                 int h = static_cast<int>(td.Height);
+                                float invWhite = 1.0f / std::max(1.0f, sdrWhiteMult);
+
                                 for (int y = 0; y < h; ++y) {
                                     int dy = dstOffY + y;
                                     if (dy < 0 || dy >= canvas.height) continue;
@@ -91,11 +205,36 @@ bool CaptureViaDxgiOverlay(PixelBuffer& canvas, const RECT& vBounds) {
                                     int x1 = std::min(canvas.width, dstOffX + w);
                                     if (x1 <= x0) continue;
                                     int sx = x0 - dstOffX;
-                                    const uint8_t* srcRow = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch + sx * 4;
-                                    uint8_t* dstRow = canvas.Row(dy) + x0 * 4;
                                     int cnt = x1 - x0;
-                                    std::memcpy(dstRow, srcRow, static_cast<size_t>(cnt) * 4);
-                                    for (int i = 0; i < cnt; ++i) dstRow[i * 4 + 3] = 255;
+                                    uint8_t* dstRow = canvas.Row(dy) + x0 * 4;
+
+                                    if (td.Format == DXGI_FORMAT_R16G16B16A16_FLOAT) {
+                                        const auto* srcHalf = reinterpret_cast<const uint16_t*>(
+                                            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch) + static_cast<size_t>(sx) * 4;
+                                        for (int i = 0; i < cnt; ++i) {
+                                            float r = HalfToFloat(srcHalf[i * 4 + 0]);
+                                            float g = HalfToFloat(srcHalf[i * 4 + 1]);
+                                            float b = HalfToFloat(srcHalf[i * 4 + 2]);
+                                            dstRow[i * 4 + 0] = LinearScRgbToSrgbByte(b, invWhite);
+                                            dstRow[i * 4 + 1] = LinearScRgbToSrgbByte(g, invWhite);
+                                            dstRow[i * 4 + 2] = LinearScRgbToSrgbByte(r, invWhite);
+                                            dstRow[i * 4 + 3] = 255;
+                                        }
+                                    } else if (td.Format == DXGI_FORMAT_R10G10B10A2_UNORM) {
+                                        const auto* src32 = reinterpret_cast<const uint32_t*>(
+                                            static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch) + sx;
+                                        for (int i = 0; i < cnt; ++i) {
+                                            uint32_t px = src32[i];
+                                            dstRow[i * 4 + 0] = static_cast<uint8_t>((((px >> 20) & 0x3FFu) * 255u + 511u) / 1023u);
+                                            dstRow[i * 4 + 1] = static_cast<uint8_t>((((px >> 10) & 0x3FFu) * 255u + 511u) / 1023u);
+                                            dstRow[i * 4 + 2] = static_cast<uint8_t>(((px & 0x3FFu) * 255u + 511u) / 1023u);
+                                            dstRow[i * 4 + 3] = 255;
+                                        }
+                                    } else {
+                                        const uint8_t* srcRow = static_cast<const uint8_t*>(mapped.pData) + static_cast<size_t>(y) * mapped.RowPitch + sx * 4;
+                                        std::memcpy(dstRow, srcRow, static_cast<size_t>(cnt) * 4);
+                                        for (int i = 0; i < cnt; ++i) dstRow[i * 4 + 3] = 255;
+                                    }
                                 }
                                 ctx->Unmap(staging.Get(), 0);
                                 anyCaptured = true;
@@ -187,13 +326,18 @@ bool ScreenCapture::CaptureVirtualDesktop(PixelBuffer& outPremul, RECT& outVirtu
 
     // 1. Ultra-fast low-memory DWM-composited GDI capture across entire virtual desktop
     bool ok = CaptureRectGdi(outVirtualBounds, outPremul, false);
+    auto hdrMonitors = QueryHdrMonitors();
     if (ok && outPremul.Valid()) {
+        // On Windows HDR monitors, GDI BitBlt washes out highlights; overlay exact scRGB FP16 tone-mapped regions via DXGI
+        if (!hdrMonitors.empty()) {
+            CaptureViaDxgiOverlay(outPremul, outVirtualBounds, hdrMonitors, true);
+        }
         return true;
     }
 
     // 2. Multi-GPU DXGI Desktop Duplication fallback (for exclusive/DWM-bypass scenarios)
     outPremul.Allocate(vw, vh, true);
-    if (CaptureViaDxgiOverlay(outPremul, outVirtualBounds)) {
+    if (CaptureViaDxgiOverlay(outPremul, outVirtualBounds, hdrMonitors, false)) {
         return true;
     }
     return false;

@@ -68,7 +68,7 @@ bool CopyFeedbackWindow::Init(
         workRc = mi.rcWork;
     }
 
-    float dpi = GetWindowDpiScale(nullptr);
+    float dpi = GetMonitorDpiScale(mon);
     font_ = CreateFontW(-DipToPx(13.5f, dpi), 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
         DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
         DEFAULT_PITCH, L"Microsoft YaHei UI");

@@ -294,11 +294,17 @@ bool SettingsWindow::Init(HINSTANCE hInst, int initialTab, const std::wstring& v
     cmbFormat_ = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | CBS_DROPDOWNLIST,
         0, 0, 100, 160, hwnd_, nullptr, hInst, nullptr);
     ApplyDarkControlTheme(cmbFormat_, dark_);
-    const wchar_t* fmts[] = { L"png", L"jpg", L"webp", L"bmp" };
+    formatOptions_.clear();
+    formatOptions_.push_back(L"png");
+    formatOptions_.push_back(L"jpg");
+    if (ImageCodec::IsWebpEncodeSupported()) {
+        formatOptions_.push_back(L"webp");
+    }
+    formatOptions_.push_back(L"bmp");
     int fmtSel = 0;
-    for (int i = 0; i < 4; ++i) {
-        SendMessageW(cmbFormat_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(fmts[i]));
-        if (_wcsicmp(snip_.defaultFormat.c_str(), fmts[i]) == 0) fmtSel = i;
+    for (int i = 0; i < static_cast<int>(formatOptions_.size()); ++i) {
+        SendMessageW(cmbFormat_, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(formatOptions_[i].c_str()));
+        if (_wcsicmp(snip_.defaultFormat.c_str(), formatOptions_[i].c_str()) == 0) fmtSel = i;
     }
     SendMessageW(cmbFormat_, CB_SETCURSEL, fmtSel, 0);
 
@@ -378,7 +384,12 @@ bool SettingsWindow::Init(HINSTANCE hInst, int initialTab, const std::wstring& v
     lblApiTimeout_ = mkLabel(L"请求超时 (ms):");
     edtApiTimeout_ = mkEdit(std::to_wstring(ocr_.apiTimeoutMs), ES_NUMBER | ES_AUTOHSCROLL);
     lblApiKey_     = mkLabel(L"API Key (Bearer 密钥):");
-    edtApiKey_     = mkEdit(ocr_.apiKey, ES_PASSWORD | ES_AUTOHSCROLL);
+    edtApiKey_     = mkEdit(ocr_.apiKeyFromEnv ? L"" : ocr_.apiKey, ES_PASSWORD | ES_AUTOHSCROLL);
+    if (ocr_.apiKeyFromEnv) {
+        constexpr UINT kEmSetCueBanner = 0x1501;
+        SendMessageW(edtApiKey_, kEmSetCueBanner, TRUE,
+            reinterpret_cast<LPARAM>(L"已从环境变量 LITE_OCR_API_KEY 加载（留空保持不变）"));
+    }
     btnToggleKey_  = mkBtn(ID_TOGGLE_KEY_MASK, L"显示");
     lblApiPrompt_  = mkLabel(L"识别系统提示词 (Prompt):");
     edtApiPrompt_  = mkEdit(ocr_.apiPrompt, ES_MULTILINE | ES_AUTOVSCROLL | WS_VSCROLL);
@@ -714,6 +725,9 @@ void SettingsWindow::StartAsyncApiTest() {
     if (apiTesting_) return;
     std::wstring url = GetWndTextStr(edtApiUrl_);
     std::wstring key = GetWndTextStr(edtApiKey_);
+    if (key.empty() && ocr_.apiKeyFromEnv) {
+        key = ocr_.apiKey;
+    }
     std::wstring model = GetWndTextStr(edtApiModel_);
     std::wstring prompt = GetWndTextStr(edtApiPrompt_);
     int timeoutMs = Clamp(_wtoi(GetWndTextStr(edtApiTimeout_).c_str()), 3000, 120000);
@@ -757,9 +771,13 @@ bool SettingsWindow::SaveAllSettings() {
     CreateDirectoryW(dir.c_str(), nullptr);
     snip_.saveDir = dir;
 
-    const wchar_t* fmts[] = { L"png", L"jpg", L"webp", L"bmp" };
-    int fmtIdx = Clamp(static_cast<int>(SendMessageW(cmbFormat_, CB_GETCURSEL, 0, 0)), 0, 3);
-    snip_.defaultFormat = fmts[fmtIdx];
+    if (!formatOptions_.empty()) {
+        int fmtIdx = Clamp(static_cast<int>(SendMessageW(cmbFormat_, CB_GETCURSEL, 0, 0)),
+                           0, static_cast<int>(formatOptions_.size()) - 1);
+        snip_.defaultFormat = formatOptions_[fmtIdx];
+    } else {
+        snip_.defaultFormat = L"png";
+    }
     snip_.jpegQuality = Clamp(_wtoi(GetWndTextStr(edtJpegQ_).c_str()), 10, 100);
 
     const int fpsOpts[] = { 15, 24, 30, 60 };
@@ -789,7 +807,13 @@ bool SettingsWindow::SaveAllSettings() {
     ocr_.apiUrl = GetWndTextStr(edtApiUrl_);
     ocr_.apiModel = GetWndTextStr(edtApiModel_);
     if (ocr_.apiModel.empty()) ocr_.apiModel = L"gpt-4o-mini";
-    ocr_.apiKey = GetWndTextStr(edtApiKey_);
+    std::wstring enteredKey = GetWndTextStr(edtApiKey_);
+    if (enteredKey.empty() && ocr_.apiKeyFromEnv) {
+        ocr_.apiKeyFromEnv = true; // preserve LITE_OCR_API_KEY env var without writing plaintext to INI
+    } else {
+        ocr_.apiKey = std::move(enteredKey);
+        ocr_.apiKeyFromEnv = false;
+    }
     ocr_.apiTimeoutMs = Clamp(_wtoi(GetWndTextStr(edtApiTimeout_).c_str()), 3000, 120000);
     std::wstring prompt = GetWndTextStr(edtApiPrompt_);
     if (!prompt.empty()) ocr_.apiPrompt = prompt;

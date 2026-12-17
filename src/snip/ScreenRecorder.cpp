@@ -270,7 +270,7 @@ bool ScreenRecorder::Start(
     RECT monRc{ 0, 0, GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN) };
     if (mon && GetMonitorInfoW(mon, &mi)) monRc = mi.rcWork;
 
-    float dpi = GetWindowDpiScale(nullptr);
+    float dpi = GetMonitorDpiScale(mon);
     int barW = DipToPx(296.0f, dpi);
     int barH = DipToPx(44.0f, dpi);
     int sx = monRc.left + ((monRc.right - monRc.left) - barW) / 2;

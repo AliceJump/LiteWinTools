@@ -7,6 +7,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace lite {
 
@@ -64,6 +65,7 @@ private:
 
     SnipSettings snip_;
     OcrConfig ocr_;
+    std::vector<std::wstring> formatOptions_;
     bool origAutoRun_ = false;
 
     HFONT titleFont_ = nullptr;

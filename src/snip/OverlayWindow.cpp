@@ -18,10 +18,15 @@ constexpr UINT WM_APP_OVERLAY_ESC = WM_APP + 43;
 
 HHOOK g_overlayEscHook = nullptr;
 HWND  g_overlayEscHwnd = nullptr;
+HWND  g_overlayTextEditHwnd = nullptr;
 bool  g_swallowOverlayEscUp = false;
 
 LRESULT CALLBACK OverlayEscKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
     if (nCode == HC_ACTION && g_overlayEscHwnd && IsWindowVisible(g_overlayEscHwnd)) {
+        // Let native inline EDIT + Windows IME handle Esc first (so Esc dismisses Chinese IME candidates without losing typed text)
+        if (g_overlayTextEditHwnd && IsWindow(g_overlayTextEditHwnd)) {
+            return CallNextHookEx(g_overlayEscHook, nCode, wParam, lParam);
+        }
         const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
         if (kb && kb->vkCode == VK_ESCAPE) {
             if (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN) {
@@ -135,6 +140,7 @@ bool OverlayWindow::RunModal(HINSTANCE hInst, CaptureMode initialMode, OverlayRe
         g_overlayEscHook = nullptr;
     }
     g_overlayEscHwnd = nullptr;
+    g_overlayTextEditHwnd = nullptr;
     g_swallowOverlayEscUp = false;
 
     ov.CancelInlineText();
@@ -265,19 +271,7 @@ float OverlayWindow::GetMonitorDpi(PointF clientPt) const {
         static_cast<LONG>(std::lround(clientPt.y)) + virtualBounds_.top
     };
     HMONITOR mon = MonitorFromPoint(sp, MONITOR_DEFAULTTONEAREST);
-    if (mon) {
-        HMODULE shcore = GetModuleHandleW(L"shcore.dll");
-        if (!shcore) shcore = LoadLibraryExW(L"shcore.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (shcore) {
-            using GetDpiForMonitorFn = HRESULT(WINAPI*)(HMONITOR, int, UINT*, UINT*);
-            auto fn = reinterpret_cast<GetDpiForMonitorFn>(GetProcAddress(shcore, "GetDpiForMonitor"));
-            UINT dx = 96, dy = 96;
-            if (fn && SUCCEEDED(fn(mon, 0 /*MDT_EFFECTIVE_DPI*/, &dx, &dy)) && dx > 0) {
-                return static_cast<float>(dx) / 96.0f;
-            }
-        }
-    }
-    return GetWindowDpiScale(hwnd_);
+    return mon ? GetMonitorDpiScale(mon) : GetWindowDpiScale(hwnd_);
 }
 
 void OverlayWindow::LayoutModeBar() {
@@ -1012,6 +1006,7 @@ void OverlayWindow::BeginInlineText(PointF pos) {
         WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
         ex, ey, ew, eh, hwnd_, nullptr, hInst_, nullptr);
     if (textEditHwnd_) {
+        g_overlayTextEditHwnd = textEditHwnd_;
         SendMessageW(textEditHwnd_, WM_SETFONT, reinterpret_cast<WPARAM>(textEditFont_), TRUE);
         SetWindowLongPtrW(textEditHwnd_, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
         origTextEditProc_ = reinterpret_cast<WNDPROC>(
@@ -1021,6 +1016,7 @@ void OverlayWindow::BeginInlineText(PointF pos) {
 }
 
 void OverlayWindow::CancelInlineText() {
+    g_overlayTextEditHwnd = nullptr;
     if (textEditHwnd_) {
         if (origTextEditProc_) {
             SetWindowLongPtrW(textEditHwnd_, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(origTextEditProc_));
@@ -1256,7 +1252,7 @@ void OverlayWindow::ExecuteAction(int cmd) {
         if (BakeSelected(baked, settings.beautifyShadow)) {
             ShowWindow(hwnd_, SW_HIDE);
             std::wstring fileBuf(4096, L'\0');
-            auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename() + L".png";
+            auto defName = L"LiteSnip_" + FormatCurrentTimestampForFilename();
             wcsncpy_s(fileBuf.data(), fileBuf.size(), defName.c_str(), _TRUNCATE);
             bool hasWebp = ImageCodec::IsWebpEncodeSupported();
             OPENFILENAMEW ofn{};
@@ -1267,7 +1263,7 @@ void OverlayWindow::ExecuteAction(int cmd) {
             ofn.lpstrFile = fileBuf.data();
             ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
             ofn.lpstrInitialDir = settings.saveDir.c_str();
-            ofn.lpstrDefExt = nullptr;
+            ofn.lpstrDefExt = L"";
             ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
             if (GetSaveFileNameW(&ofn)) {
                 static const wchar_t* kExtsWebp[] = { L"png", L"jpg", L"webp", L"bmp" };
